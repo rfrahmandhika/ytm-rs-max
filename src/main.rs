@@ -46,6 +46,7 @@ mod notify;
 mod opus;
 mod preset;
 mod recognize;
+mod recorder;
 mod remote;
 mod shader;
 mod sponsorblock;

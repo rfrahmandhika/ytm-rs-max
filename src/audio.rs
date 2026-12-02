@@ -174,9 +174,19 @@ pub struct AudioStatus {
     reverb: Arc<reverb::ReverbParams>,
     /// Playback speed, applied to each song as it plays.
     speed: Arc<tempo::Speed>,
+    /// Current song's downloaded audio buffer, shared for lyrics video recording muxing.
+    current_shared: std::sync::Mutex<Option<Arc<Shared>>>,
 }
 
 impl AudioStatus {
+    pub fn current_shared(&self) -> Option<Arc<Shared>> {
+        self.current_shared.lock().unwrap().clone()
+    }
+
+    fn set_current_shared(&self, shared: Option<Arc<Shared>>) {
+        *self.current_shared.lock().unwrap() = shared;
+    }
+
     /// Not connecting to the speakers, nor playing on them, any more: the menu says neither.
     /// Why they failed, if they did, still holds.
     fn remote_gone(&self) {
@@ -1932,6 +1942,7 @@ fn run(
                 {
                     old.cancel();
                 }
+                status.set_current_shared(Some(s.clone()));
                 current = generation;
                 seekable = !at.is_zero();
                 // A new slot: a seek still being built for the last song keeps the old one.
@@ -1992,6 +2003,7 @@ fn run(
                 {
                     old.cancel();
                 }
+                status.set_current_shared(Some(q.shared.clone()));
                 current = q.generation;
                 fade_out = q.fade_out;
                 song_ms = q.song_ms;

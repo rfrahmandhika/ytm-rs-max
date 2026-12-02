@@ -582,3 +582,11 @@ settings-downloads-and-counting = { $count ->
    *[other] { $shown } downloads and counting
 }
 settings-counting-downloads = Counting downloads…
+
+## Lyrics video recording
+
+settings-record-lyrics = Lyrics video recording
+settings-record-lyrics-note = Records a clean 16:9 (1920x1080, 60 fps) MP4 video with audio using ffmpeg. Press Esc to stop early.
+settings-record-folder = Save folder
+settings-record-mode = Recording mode
+settings-record-mode-desc = Real-time records while the song plays from start to end; Fast render renders frames as fast as possible.

@@ -31,6 +31,9 @@ impl App {
         }
         while let Ok(ev) = self.ch.audio_rx.try_recv() {
             match ev {
+                AudioEvent::Finished { generation } if generation == self.generation && self.recorder.active() => {
+                    super::recorder::finish(self, ctx, false);
+                }
                 AudioEvent::Finished { generation } if generation == self.generation && self.jam.guest() => {}
                 AudioEvent::Finished { generation } if generation == self.generation && self.sleep == Some(Sleep::SongEnd) => {
                     self.left_at_end();

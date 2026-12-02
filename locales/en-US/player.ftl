@@ -79,3 +79,7 @@ player-sleep-timer = Sleep timer
 player-sleep-off = Off
 player-sleep-minutes = { $minutes } min
 player-sleep-song-end = End of song
+player-record-lyrics = Record lyrics video
+player-record-realtime = Real-time
+player-record-fast = Fast render
+player-record-open-folder = Open recordings folder

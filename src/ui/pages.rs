@@ -2883,6 +2883,41 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
             toggle(ui, &mut app.lyrics_full_rate, tr!("settings-lyrics-full-frame-rate"));
         });
     });
+    settings_section(ui, tr!("settings-record-lyrics"), None, Some(tr!("settings-record-lyrics-note")), |ui| {
+        let folder = crate::recorder::folder().display().to_string();
+        setting_row(ui, tr!("settings-record-folder"), Some(&folder), |ui| {
+            if pill(ui, tr!("settings-change"), None, false).clicked() {
+                crate::recorder::pick_folder(ui.ctx());
+            }
+            ui.add_space(6.0);
+            if pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false).clicked() {
+                crate::recorder::open_folder();
+            }
+        });
+        divider(ui);
+        use crate::recorder::Mode;
+        let label = |m: Mode| match m {
+            Mode::Realtime => tr!("player-record-realtime"),
+            Mode::Fast => tr!("player-record-fast"),
+        };
+        let now = crate::recorder::mode();
+        let mut pick = None;
+        setting_row(ui, tr!("settings-record-mode"), Some(tr!("settings-record-mode-desc")), |ui| {
+            let btn = dropdown_button(ui, label(now), 170.0, tr!("settings-record-mode"));
+            widgets::menu_popup(&btn).show(|ui| {
+                widgets::menu_body(ui, 170.0);
+                for m in Mode::ALL {
+                    if option_row(ui, label(m), m == now).clicked() {
+                        pick = Some(m);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some(m) = pick {
+            crate::recorder::set_mode(m);
+        }
+    });
     settings_section(ui, tr!("settings-lyrics-timing"), None, None, |ui| {
         // Offsets: seconds taken off the lyrics clock, as the extension's dock sets them.
         for (i, (title, desc, which)) in [

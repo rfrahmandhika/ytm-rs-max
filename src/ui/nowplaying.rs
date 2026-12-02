@@ -99,6 +99,52 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
         });
 }
 
+/// Clean 16:9 focus view for lyrics video recording: animated backdrop, cover + synced
+/// lyrics, no top/bottom bars, and a thin progress line along the bottom edge.
+pub fn recording_view(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) -> Rect {
+    let canvas = crate::recorder::fit_16_9(screen);
+    ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
+    let Some(track) = app.current().cloned() else { return canvas };
+    let rec_now = app.recorder.anim_now(now);
+    let was_fs = std::mem::replace(&mut app.fullscreen, true);
+    let look = app.look();
+    let [pad_x, pad_y] = look.now_playing.fullscreen_padding.unwrap_or([36.0, 28.0]);
+    let content = canvas.shrink2(vec2(pad_x, pad_y));
+    let behind = behind_panel(app, ui.ctx(), canvas, rec_now);
+    egui::Area::new(egui::Id::unique("now-playing-recording"))
+        .order(egui::Order::Middle)
+        .fixed_pos(canvas.min)
+        .show(ui.ctx(), |ui| {
+            ui.set_clip_rect(canvas);
+            backdrop(app, ui, canvas, canvas, rec_now, behind);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
+            child.set_clip_rect(canvas);
+            np_content(app, &mut child, content, &track, None, false, app.no_lyrics(), rec_now);
+            recording_progress(app, ui, canvas);
+        });
+    app.fullscreen = was_fs;
+    canvas
+}
+
+/// Thin progress bar along the bottom edge of the 16:9 recording canvas, without controls or text.
+fn recording_progress(app: &App, ui: &Ui, canvas: Rect) {
+    const BAR_H: f32 = 4.0;
+    let total = app.audio.status.duration().map_or(0.0, |d| d.as_secs_f64());
+    let pos = app
+        .recorder
+        .virtual_pos()
+        .unwrap_or_else(|| app.audio.status.position_smooth().as_secs_f64())
+        .clamp(0.0, total.max(0.0));
+    let bar = Rect::from_min_max(pos2(canvas.left(), canvas.bottom() - BAR_H), canvas.max);
+    let painter = ui.painter_at(canvas);
+    painter.rect_filled(bar, 0.0, theme::with_alpha(Color32::WHITE, 0.16));
+    if total > 0.0 {
+        let frac = (pos / total).clamp(0.0, 1.0) as f32;
+        let filled = Rect::from_min_size(bar.min, vec2(bar.width() * frac, BAR_H));
+        painter.rect_filled(filled, 0.0, app.accent_color());
+    }
+}
+
 /// A full-bleed cover behind the lyrics-only layout (reCover): it's there for the panel.
 #[derive(Clone, Copy)]
 struct BehindPanel {
@@ -1323,9 +1369,10 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let cover = named(ui.interact(hit, ui.scope_id().with(("cover-playback", &track.id)), Sense::click()), if app.playing() { crate::tr!("ui-pause") } else { crate::tr!("ui-play") });
     let on_art = !round || ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| p.distance(art.center()) <= art.width() / 2.0);
     let cover = if on_art { cover.on_hover_cursor(egui::CursorIcon::PointingHand) } else { cover };
+    let recording = app.recorder.active();
     // Full screen has no player bar: the cover is the player there, its own buttons and dimming.
-    let player = app.fullscreen && art.width() >= 280.0;
-    let hover = theme::anim_bool(ui.ctx(), ("cover-playback-hover", &track.id), !player && cover.hovered() && on_art, 0.16);
+    let player = !recording && app.fullscreen && art.width() >= 280.0;
+    let hover = if recording { 0.0 } else { theme::anim_bool(ui.ctx(), ("cover-playback-hover", &track.id), !player && cover.hovered() && on_art, 0.16) };
     if hover > 0.0 {
         if round {
             ui.painter().circle_filled(art.center(), art.width() / 2.0, theme::shade(cs.hover_dim * hover));
@@ -1338,13 +1385,13 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
         let grown = if np.cover_play_hover != 1.0 && ui.rect_contains_pointer(Rect::from_center_size(art.center(), Vec2::splat(np.cover_play_px))) { np.cover_play_hover } else { 1.0 };
         widgets::icon_at(ui, art.center(), if app.playing() || app.buffering { icon::PAUSE } else { icon::PLAY }, np.cover_play_px * 0.49 * grown, theme::with_alpha(Color32::WHITE, hover));
     }
-    if cover.clicked() && on_art { app.actions.push(Action::TogglePlay); }
+    if !recording && cover.clicked() && on_art { app.actions.push(Action::TogglePlay); }
     if player {
         cover_player(app, ui, track, art, hit, (cr, radius), round, on_art, now);
     }
     // Previous and next on the cover too, for themes that put the transport there. The bar still has them.
     let near_cover = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| art.contains(p));
-    if !player && np.cover_progress && near_cover {
+    if !recording && !player && np.cover_progress && near_cover {
         let status = app.audio.status.clone();
         let total = status.duration().map_or(0.0, |d| d.as_secs_f32());
         let pos = app.seek_drag.unwrap_or(status.position_smooth().as_secs_f32()).min(total.max(0.0));
@@ -2197,10 +2244,15 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let style = app.lyric_prefs.style(app.look());
     let accent = app.accent_color();
     let centered = narrow;
-    let playing = app.playing();
-    // Audible position: the device plays what the player hands it a buffer later.
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
-    let pos = app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64);
+    let recording = app.recorder.active();
+    let playing = app.recorder.is_fast() || app.playing();
+    let pos = if let Some(vpos) = app.recorder.virtual_pos() {
+        vpos
+    } else {
+        // Audible position: the device plays what the player hands it a buffer later.
+        let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+        app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64)
+    };
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
     let (roman, trans) = decorations(app.show_roman, app.show_trans, &app.lyric_prefs.target, app.lyrics_extras.as_ref(), id, lyrics);
     let key = {
@@ -2221,7 +2273,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         h.finish()
     };
     let own = karaoke::Own { scale: app.lyric_prefs.text_scale, weight: app.lyric_prefs.weight, deco_scale: app.lyric_prefs.deco_scale, size: None, anchor: None, padding: None, ink: None, follow: false, active_row: false };
-    let fullscreen = app.fullscreen;
+    let fullscreen = app.fullscreen || recording;
     let glass_chip = app.look().app.glass.instrumental;
     let quick_scroll = app.quick_lyric_scroll;
     let frame = karaoke::Frame { lyrics, key, roman, trans, t, playing, now, rect, style, accent, centered, own, fullscreen, glass_chip, quick_scroll, soft: false };
@@ -2229,7 +2281,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
     let mut view = std::mem::take(&mut app.lyric_view);
     let out = if karaoke::dev_off("view") { karaoke::Out { seek: None, animating: true, user_scrolling: false, active_h: 0.0 } } else { view.show(ui, frame) };
     app.lyric_view = view;
-    if let Some(s) = out.seek {
+    if !recording && let Some(s) = out.seek {
         // The line's time on the player's clock: `t` above, the other way round.
         let at = s + app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word) + app.audio.status.lyric_latency().as_secs_f64();
         app.actions.push(Action::Seek(at.max(0.0) as f32));
@@ -2394,12 +2446,46 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
         }
         // Not in a jam: pausing would pause everyone in it.
         if !app.jam.active() {
+            record_row(app, ui);
             sleep_row(app, ui);
             menu_divider(ui);
         }
         widgets::song_actions_rest(ui, track, None, &mut app.actions);
     });
     open
+}
+
+/// Record a clean 16:9 lyrics video (Real-time or Fast render) from the start of the song.
+fn record_row(app: &mut App, ui: &mut Ui) {
+    use crate::recorder::Mode;
+    let default_label = match crate::recorder::mode() {
+        Mode::Realtime => crate::tr!("player-record-realtime"),
+        Mode::Fast => crate::tr!("player-record-fast"),
+    };
+    let mut start_mode: Option<Mode> = None;
+    let mut open_folder = false;
+    submenu_row(ui, crate::tr!("player-record-lyrics"), default_label, None, None, true, |ui| {
+        widgets::menu_body(ui, 220.0);
+        if widgets::menu_choice(ui, crate::tr!("player-record-realtime"), crate::recorder::mode() == Mode::Realtime) {
+            start_mode = Some(Mode::Realtime);
+            ui.close();
+        }
+        if widgets::menu_choice(ui, crate::tr!("player-record-fast"), crate::recorder::mode() == Mode::Fast) {
+            start_mode = Some(Mode::Fast);
+            ui.close();
+        }
+        menu_divider(ui);
+        if widgets::menu_action(ui, Some(icon::FOLDER_OPEN), crate::tr!("player-record-open-folder")) {
+            open_folder = true;
+            ui.close();
+        }
+    });
+    if let Some(m) = start_mode {
+        super::recorder::start(app, ui.ctx(), Some(m));
+    }
+    if open_folder {
+        crate::recorder::open_folder();
+    }
 }
 
 /// The song's first actions as icons, for what's heard: its like goes to the song version

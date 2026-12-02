@@ -45,6 +45,7 @@ pub use titlebar::{custom as custom_titlebar, init as init_titlebar, inset as ti
 pub use titlebar::set_view as set_titlebar_view;
 mod transfer;
 mod recognize;
+mod recorder;
 mod undo;
 mod vector;
 mod wheel;
@@ -887,6 +888,8 @@ pub struct App {
     recognize: Arc<crate::recognize::Recognizer>,
     /// It paused our playback to listen; play again once it has.
     recognizing: recognize::Recognizing,
+    /// Clean 16:9 lyrics video recorder session.
+    recorder: recorder::Session,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
     signing_in: Arc<AtomicBool>,
@@ -1030,6 +1033,10 @@ impl App {
             crate::downloads::FileLyrics::from_key(&get("download_lyrics").unwrap_or_default()),
             crate::downloads::FileFormat::from_key(&get("download_format").unwrap_or_default()),
             get("download_opus_only").is_some_and(|v| v == "1"),
+        );
+        crate::recorder::init(
+            &get("record_dir").unwrap_or_default(),
+            crate::recorder::Mode::from_key(&get("record_mode").unwrap_or_default()),
         );
         crate::lastfm::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
@@ -1378,6 +1385,7 @@ impl App {
             xfer: Default::default(),
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
+            recorder: Default::default(),
             jam: Default::default(),
             toast: None,
             toast_after_unlike: None,
@@ -2046,6 +2054,7 @@ impl eframe::App for App {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
         recognize::tick(self, ctx);
+        recorder::tick(self, ctx, now);
         // Frame pacing: idle costs nothing. The background drifts slowly, so ~15 fps
         // reads as smooth on pages; the now-playing view and a page showing the playing
         // row's bars run at 30 fps, and the synced lyrics ask for 60 while they animate
@@ -2149,6 +2158,15 @@ impl eframe::App for App {
         titlebar::sync(&ctx, (layout != mini::Layout::Blank).then_some(layout == mini::Layout::Full));
         dev::dev_memory(&ctx, now);
         dev::dev_probe(&ctx);
+        if self.recorder.active() {
+            titlebar::set_fullscreen(&ctx, true);
+            if !self.recorder.is_fast() {
+                shell::background_clock(self, now);
+            }
+            let canvas = nowplaying::recording_view(self, ui, screen, now);
+            recorder::after_draw(self, &ctx, screen, canvas, now);
+            return;
+        }
         if layout == mini::Layout::Mini && mini::video_active() {
             mini::video_pip(self, ui, now);
             // Any shape: by every edge and corner, unlike the strip.
@@ -2512,6 +2530,9 @@ impl eframe::App for App {
         storage.set_string("download_lyrics", crate::downloads::file_lyrics().key().to_owned());
         storage.set_string("download_format", crate::downloads::format().key().to_owned());
         storage.set_string("download_opus_only", b(crate::downloads::opus_only()));
+        let rec_folder = crate::recorder::folder();
+        storage.set_string("record_dir", if rec_folder == crate::recorder::default_folder() { String::new() } else { rec_folder.display().to_string() });
+        storage.set_string("record_mode", crate::recorder::mode().key().to_owned());
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         storage.set_string("language", self.language.clone().unwrap_or_default());

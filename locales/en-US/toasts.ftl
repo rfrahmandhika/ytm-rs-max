@@ -61,3 +61,15 @@ recognize-play = Play
 recognize-playlist = Add to playlist
 recognize-cancel = Cancel
 recognize-dismiss = Dismiss
+
+## Lyrics video recording
+
+record-title-preparing = Preparing recording… — ytm-rs
+record-title-progress = Recording { $percent }% (Esc to stop) — ytm-rs
+record-title-finalizing = Finalizing recording… — ytm-rs
+record-ffmpeg-missing = ffmpeg was not found in PATH
+record-nothing-playing = Nothing is playing to record
+record-unknown-duration = Song length is not known yet
+record-saved = Recording saved: { $file }
+record-canceled = Recording canceled
+record-failed = Recording failed: { $error }

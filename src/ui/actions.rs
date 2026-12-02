@@ -579,6 +579,12 @@ impl App {
         if self.hotkeys.capturing() {
             return;
         }
+        if self.recorder.active() {
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                super::recorder::finish(self, ctx, true);
+            }
+            return;
+        }
         palette::shortcut(self, ctx);
         let typing = ctx.egui_wants_keyboard_input();
         // In a text box, Ctrl+arrows move the cursor by words (and lines) instead; on a

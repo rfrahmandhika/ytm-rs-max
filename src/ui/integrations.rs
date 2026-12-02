@@ -100,7 +100,12 @@ impl App {
     /// player is the video: Wayland lets no app put itself above others, but a KDE window
     /// rule for that title (and the app, ytm-rs) can.
     pub(super) fn sync_title(&mut self, ctx: &egui::Context) {
-        let want = if self.mini.active() && super::mini::video_active() {
+        let want = if let Some(hint) = self.recorder.title_hint(
+            self.audio.status.position_smooth().as_secs_f64(),
+            self.audio.status.duration().map_or(0.0, |d| d.as_secs_f64()),
+        ) {
+            hint
+        } else if self.mini.active() && super::mini::video_active() {
             crate::tr!("player-pip").to_owned()
         } else {
             window_title(self.current().map(|t| (t.title.as_str(), t.artist_line())))
