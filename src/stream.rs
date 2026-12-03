@@ -1017,13 +1017,64 @@ fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
     })
 }
 
-/// A song's decoder: rodio's own (AAC, or a podcast feed's MP3) or Opus.
+/// Pre-decoded interleaved stereo f32 PCM at a fixed sample rate (used by AI Karaoke mode).
+pub struct PcmSource {
+    samples: Arc<Vec<f32>>,
+    rate: u32,
+    pos: usize,
+}
+
+impl PcmSource {
+    pub fn new(samples: Arc<Vec<f32>>, rate: u32) -> Self {
+        Self { samples, rate: rate.max(1), pos: 0 }
+    }
+}
+
+impl Iterator for PcmSource {
+    type Item = rodio::Sample;
+
+    fn next(&mut self) -> Option<rodio::Sample> {
+        let s = *self.samples.get(self.pos)?;
+        self.pos += 1;
+        Some(s)
+    }
+}
+
+impl rodio::Source for PcmSource {
+    fn current_span_len(&self) -> Option<usize> {
+        Some(self.samples.len().saturating_sub(self.pos))
+    }
+
+    fn channels(&self) -> rodio::ChannelCount {
+        std::num::NonZero::new(2).unwrap()
+    }
+
+    fn sample_rate(&self) -> rodio::SampleRate {
+        std::num::NonZero::new(self.rate).unwrap()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        let frames = self.samples.len() / 2;
+        Some(Duration::from_secs_f64(frames as f64 / f64::from(self.rate)))
+    }
+
+    fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
+        let frame = (pos.as_secs_f64() * f64::from(self.rate)).round() as usize;
+        let idx = frame.saturating_mul(2).min(self.samples.len());
+        self.pos = idx;
+        Ok(())
+    }
+}
+
+/// A song's decoder: rodio's own (AAC, or a podcast feed's MP3), Opus, HLS, or raw PCM.
 pub enum TrackDecoder {
     Aac(Mp4Trim<rodio::Decoder<StreamReader>>),
     /// Boxed: its decoder state is about 11 KB.
     Opus(Box<crate::opus::OpusSource>),
     /// AAC from HLS segments.
     Hls(Box<crate::hls::HlsSource>),
+    /// Pre-decoded stereo PCM (e.g. AI vocal-removed karaoke track).
+    Pcm(PcmSource),
 }
 
 impl Iterator for TrackDecoder {
@@ -1034,6 +1085,7 @@ impl Iterator for TrackDecoder {
             Self::Aac(d) => d.next(),
             Self::Opus(d) => d.next(),
             Self::Hls(d) => d.next(),
+            Self::Pcm(d) => d.next(),
         }
     }
 }
@@ -1044,6 +1096,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.current_span_len(),
             Self::Opus(d) => d.current_span_len(),
             Self::Hls(d) => d.current_span_len(),
+            Self::Pcm(d) => d.current_span_len(),
         }
     }
     fn channels(&self) -> rodio::ChannelCount {
@@ -1051,6 +1104,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.channels(),
             Self::Opus(d) => d.channels(),
             Self::Hls(d) => d.channels(),
+            Self::Pcm(d) => d.channels(),
         }
     }
     fn sample_rate(&self) -> rodio::SampleRate {
@@ -1058,6 +1112,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.sample_rate(),
             Self::Opus(d) => d.sample_rate(),
             Self::Hls(d) => d.sample_rate(),
+            Self::Pcm(d) => d.sample_rate(),
         }
     }
     fn total_duration(&self) -> Option<Duration> {
@@ -1065,6 +1120,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.total_duration(),
             Self::Opus(d) => d.total_duration(),
             Self::Hls(d) => d.total_duration(),
+            Self::Pcm(d) => d.total_duration(),
         }
     }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
@@ -1072,6 +1128,7 @@ impl rodio::Source for TrackDecoder {
             Self::Aac(d) => d.try_seek(pos),
             Self::Opus(d) => d.try_seek(pos),
             Self::Hls(d) => d.try_seek(pos),
+            Self::Pcm(d) => d.try_seek(pos),
         }
     }
 }

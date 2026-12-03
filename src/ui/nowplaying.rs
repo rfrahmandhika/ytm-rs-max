@@ -2446,6 +2446,7 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
         }
         // Not in a jam: pausing would pause everyone in it.
         if !app.jam.active() {
+            karaoke_row(app, ui);
             record_row(app, ui);
             sleep_row(app, ui);
             menu_divider(ui);
@@ -2453,6 +2454,20 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
         widgets::song_actions_rest(ui, track, None, &mut app.actions);
     });
     open
+}
+
+/// Toggle AI vocal removal (Karaoke mode) for the playing song.
+fn karaoke_row(app: &mut App, ui: &mut Ui) {
+    let busy = app.karaoke_busy.is_some();
+    let label = if busy {
+        crate::tr!("player-karaoke-preparing")
+    } else {
+        crate::tr!("player-karaoke-mode")
+    };
+    if widgets::menu_choice(ui, label, app.karaoke_mode) {
+        app.toggle_karaoke();
+        ui.close();
+    }
 }
 
 /// Record a clean 16:9 lyrics video (Real-time or Fast render) from the start of the song.

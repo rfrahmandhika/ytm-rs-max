@@ -119,6 +119,8 @@ pub enum Req {
     MusicVideo(Track),
     /// The animated cover standing in for a song's cover, if it has one.
     Canvas(Track),
+    /// Remove vocals from the active track locally using the ONNX MDX-Net model (Karaoke mode).
+    SeparateVocals { track_id: String, generation: u64, shared: Arc<Shared>, cancel: Arc<AtomicBool> },
     /// Resolve and download a track ahead of time so skipping to it is instant.
     Prefetch { video_id: String, song_of: Option<Track> },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
@@ -198,6 +200,7 @@ impl Req {
             Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
             Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
+            Req::SeparateVocals { .. } => crate::tr!("player-karaoke-mode"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
             Req::Dislike { .. } => crate::tr!("ui-dislike-song"),
             Req::RemoveRating { .. } => crate::tr!("backend-rating"),
@@ -513,6 +516,8 @@ pub enum Resp {
     VideoStream { video_id: String, max_height: u32, stream: Option<innertube::VideoStream> },
     /// `clip`: the HLS playlist of the song's animated cover; `None`: it has none.
     Canvas { video_id: String, clip: Option<String> },
+    KaraokeReady { track_id: String, generation: u64, samples: Arc<Vec<f32>> },
+    KaraokeFailed { track_id: String, generation: u64, error: String },
     Suggest { query: String, round: u64, terms: Vec<ytm::Suggestion>, hits: Vec<Card> },
     /// An album or playlist; `more`: the rest of its songs follow in `CollectionMore`.
     Collection { load: u64, c: Collection, more: bool },
@@ -1675,6 +1680,19 @@ impl Backend {
                 }
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },
                 Req::Canvas(track) => Resp::Canvas { clip: crate::canvas::find(&self.http(), &self.data_dir, &track).await, video_id: track.id },
+                Req::SeparateVocals { track_id, generation, shared, cancel } => {
+                    let http = self.http();
+                    let data_dir = self.data_dir.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        crate::karaoke_audio::separate_vocals(&http, &data_dir, &shared, &cancel)
+                    })
+                    .await;
+                    match res {
+                        Ok(Ok(samples)) => Resp::KaraokeReady { track_id, generation, samples },
+                        Ok(Err(e)) => Resp::KaraokeFailed { track_id, generation, error: format!("{e:#}") },
+                        Err(e) => Resp::KaraokeFailed { track_id, generation, error: format!("task failed: {e}") },
+                    }
+                }
                 Req::Prefetch { video_id, song_of } => {
                     self.prefetch(video_id, song_of).await?;
                     return Ok(None);

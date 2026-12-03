@@ -29,6 +29,7 @@ mod images;
 mod jam;
 mod innertube;
 mod jsc;
+mod karaoke_audio;
 mod lastfm;
 mod scrobble_store;
 #[cfg(test)]

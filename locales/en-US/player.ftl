@@ -83,3 +83,5 @@ player-record-lyrics = Record lyrics video
 player-record-realtime = Real-time
 player-record-fast = Fast render
 player-record-open-folder = Open recordings folder
+player-karaoke-mode = Karaoke mode
+player-karaoke-preparing = Karaoke mode (preparing…)

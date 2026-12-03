@@ -36,6 +36,9 @@ pub enum AudioCmd {
     GaplessStarted(u64),
     /// A decoder positioned at `at`, replacing the current one; only the latest seek's lands.
     Replace { generation: u64, seek: u64, decoder: TrackDecoder, at: Duration, seekable: bool },
+    /// Swap the current track's decoder in-place (for AI Karaoke vocal removal / restore) at
+    /// the current playback position without altering the underlying `Shared` stream.
+    SwapKaraoke { generation: u64, decoder: TrackDecoder },
     Pause,
     Resume,
     Stop,
@@ -181,6 +184,10 @@ pub struct AudioStatus {
 impl AudioStatus {
     pub fn current_shared(&self) -> Option<Arc<Shared>> {
         self.current_shared.lock().unwrap().clone()
+    }
+
+    pub fn started_generation(&self) -> u64 {
+        self.started_gen.load(Ordering::Acquire)
     }
 
     fn set_current_shared(&self, shared: Option<Arc<Shared>>) {
@@ -2052,6 +2059,28 @@ fn run(
                 let heard = output.pulled();
                 put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
                 // Paused, nothing else tells the UI (and the system media controls) where it is now.
+                status.set_position(at.as_millis() as u64);
+                wake();
+            }
+            Ok(AudioCmd::SwapKaraoke { generation, mut decoder }) => {
+                if generation != current {
+                    continue;
+                }
+                let at = status.playback_position(song_pos(&song_ms), position_start);
+                let _ = rodio::Source::try_seek(&mut decoder, at);
+                clear_queued(&mut queued, &mut prepare_sent, true);
+                let casting = output.casting();
+                if !casting {
+                    output.flush();
+                }
+                song_ms = Arc::new(AtomicU64::new(0));
+                position_start = at;
+                let song = tempo(decoder, at, &song_ms);
+                if casting {
+                    output.flush();
+                }
+                let heard = output.pulled();
+                put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
                 status.set_position(at.as_millis() as u64);
                 wake();
             }

@@ -73,3 +73,10 @@ record-unknown-duration = Song length is not known yet
 record-saved = Recording saved: { $file }
 record-canceled = Recording canceled
 record-failed = Recording failed: { $error }
+
+## AI Karaoke mode
+
+karaoke-preparing = Removing vocals… (downloading model on first use)
+karaoke-ready = Karaoke mode on
+karaoke-off = Karaoke mode off
+karaoke-failed = Karaoke mode failed: { $error }

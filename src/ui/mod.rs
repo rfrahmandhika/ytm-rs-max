@@ -890,6 +890,10 @@ pub struct App {
     recognizing: recognize::Recognizing,
     /// Clean 16:9 lyrics video recorder session.
     recorder: recorder::Session,
+    /// AI Karaoke mode (vocals removed via local MDX-Net ONNX model).
+    karaoke_mode: bool,
+    karaoke_busy: Option<(String, u64, Arc<AtomicBool>)>,
+    karaoke_cache: Option<(String, Arc<Vec<f32>>)>,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
     signing_in: Arc<AtomicBool>,
@@ -1386,6 +1390,9 @@ impl App {
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
             recorder: Default::default(),
+            karaoke_mode: false,
+            karaoke_busy: None,
+            karaoke_cache: None,
             jam: Default::default(),
             toast: None,
             toast_after_unlike: None,
@@ -1867,7 +1874,76 @@ impl App {
         self.storage.clear(ctx, self.backend.data_dir(), keep_updates);
     }
 
+    pub(super) fn toggle_karaoke(&mut self) {
+        self.karaoke_mode = !self.karaoke_mode;
+        if let Some((_, _, cancel)) = self.karaoke_busy.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !self.karaoke_mode {
+            // Restore the original vocal+instrumental stream at the current playback position.
+            if let Some(shared) = self.audio.status.current_shared()
+                && let Ok(dec) = crate::stream::decoder(shared, true)
+            {
+                self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation: self.generation, decoder: dec });
+            }
+            self.toast(crate::tr!("karaoke-off"));
+            return;
+        }
+        let Some(track) = self.current().cloned() else {
+            self.karaoke_mode = false;
+            return;
+        };
+        if let Some((cached_id, samples)) = &self.karaoke_cache
+            && *cached_id == track.id
+        {
+            let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
+                samples.clone(),
+                crate::karaoke_audio::TARGET_RATE,
+            ));
+            self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation: self.generation, decoder: dec });
+            self.toast(crate::tr!("karaoke-ready"));
+            return;
+        }
+        self.toast(crate::tr!("karaoke-preparing"));
+        self.sync_karaoke();
+    }
 
+    fn sync_karaoke(&mut self) {
+        if !self.karaoke_mode {
+            return;
+        }
+        let Some(track) = self.current().cloned() else { return };
+        let generation = self.generation;
+        if self.karaoke_busy.as_ref().is_some_and(|(id, g, _)| *id == track.id && *g == generation) {
+            return;
+        }
+        // Cancel stale separation from a previous song.
+        if let Some((_, _, cancel)) = self.karaoke_busy.take() {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some((cached_id, samples)) = &self.karaoke_cache
+            && *cached_id == track.id
+        {
+            let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
+                samples.clone(),
+                crate::karaoke_audio::TARGET_RATE,
+            ));
+            self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation, decoder: dec });
+            return;
+        }
+        let Some(shared) = self.audio.status.current_shared() else { return };
+        if self.audio.status.started_generation() != generation {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.karaoke_busy = Some((track.id.clone(), generation, cancel.clone()));
+        self.backend.request(Req::SeparateVocals {
+            track_id: track.id,
+            generation,
+            shared,
+            cancel,
+        });
+    }
 }
 
 
@@ -2055,6 +2131,7 @@ impl eframe::App for App {
         }
         recognize::tick(self, ctx);
         recorder::tick(self, ctx, now);
+        self.sync_karaoke();
         // Frame pacing: idle costs nothing. The background drifts slowly, so ~15 fps
         // reads as smooth on pages; the now-playing view and a page showing the playing
         // row's bars run at 30 fps, and the synced lyrics ask for 60 while they animate
