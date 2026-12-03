@@ -7,7 +7,7 @@
 use std::f32::consts::TAU;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
@@ -22,6 +22,58 @@ pub const MODEL_FILE: &str = "UVR-MDX-NET-Inst_HQ_3.onnx";
 const MODEL_URL: &str = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx";
 pub const TARGET_RATE: u32 = 44_100;
 const HOP_LENGTH: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum KaraokeModel {
+    #[default]
+    Off,
+    Dsp,
+    MdxNet,
+}
+
+impl KaraokeModel {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Dsp, Self::MdxNet];
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Stage {
+    Idle = 0,
+    Downloading = 1,
+    Loading = 2,
+    Separating = 3,
+}
+
+impl Stage {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Downloading,
+            2 => Self::Loading,
+            3 => Self::Separating,
+            _ => Self::Idle,
+        }
+    }
+}
+
+/// Lock-free progress reported from the AI separation worker to the UI toast.
+#[derive(Default)]
+pub struct Progress {
+    stage: AtomicU8,
+    percent: AtomicU8,
+}
+
+impl Progress {
+    pub fn set(&self, stage: Stage, percent: u8) {
+        self.percent.store(percent.min(100), Ordering::Relaxed);
+        self.stage.store(stage as u8, Ordering::Release);
+    }
+
+    pub fn get(&self) -> (Stage, u8) {
+        let stage = Stage::from_u8(self.stage.load(Ordering::Acquire));
+        let percent = self.percent.load(Ordering::Relaxed);
+        (stage, percent)
+    }
+}
 
 type CachedSession = (PathBuf, Arc<Mutex<Session>>, ModelParams);
 
@@ -51,7 +103,7 @@ pub fn model_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Download the MDX-Net ONNX model if it isn't already present on disk.
-pub fn ensure_model(http: &reqwest::Client, data_dir: &Path, cancel: &AtomicBool) -> Result<PathBuf> {
+pub fn ensure_model(http: &reqwest::Client, data_dir: &Path, cancel: &AtomicBool, progress: &Progress) -> Result<PathBuf> {
     let path = model_path(data_dir);
     if path.is_file() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 10_000_000) {
         return Ok(path);
@@ -66,36 +118,41 @@ pub fn ensure_model(http: &reqwest::Client, data_dir: &Path, cancel: &AtomicBool
     let _ = std::fs::remove_file(&tmp);
 
     log::info!("karaoke: downloading {MODEL_FILE}");
+    progress.set(Stage::Downloading, 0);
     let url = MODEL_URL.to_owned();
     let http = http.clone();
-    // Run the blocking download via reqwest::blocking or tokio handle? We're called on tokio or a worker thread;
-    // use a tiny one-off thread if needed or block_in_place, or tokio::runtime::Handle::try_current().
     let res = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(download_to_file(&http, &url, &tmp, cancel)))
+        tokio::task::block_in_place(|| handle.block_on(download_to_file(&http, &url, &tmp, cancel, progress)))
     } else {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        rt.block_on(download_to_file(&http, &url, &tmp, cancel))
+        rt.block_on(download_to_file(&http, &url, &tmp, cancel, progress))
     };
     if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e);
     }
     std::fs::rename(&tmp, &path).context("finalize downloaded model")?;
+    progress.set(Stage::Downloading, 100);
     log::info!("karaoke: model ready at {}", path.display());
     Ok(path)
 }
 
-async fn download_to_file(http: &reqwest::Client, url: &str, tmp: &Path, cancel: &AtomicBool) -> Result<()> {
+async fn download_to_file(http: &reqwest::Client, url: &str, tmp: &Path, cancel: &AtomicBool, progress: &Progress) -> Result<()> {
     let mut resp = http.get(url).send().await.context("request model")?;
     if !resp.status().is_success() {
         bail!("model download HTTP {}", resp.status());
     }
+    let total = resp.content_length().unwrap_or(67_000_000).max(1);
+    let mut got: u64 = 0;
     let mut file = std::fs::File::create(tmp).context("create temp model file")?;
     while let Some(chunk) = resp.chunk().await.context("read model chunk")? {
         if cancel.load(Ordering::Relaxed) {
             bail!("canceled");
         }
         file.write_all(&chunk).context("write model chunk")?;
+        got = got.saturating_add(chunk.len() as u64);
+        let pct = ((got * 100) / total).min(100) as u8;
+        progress.set(Stage::Downloading, pct);
     }
     file.flush()?;
     Ok(())
@@ -146,25 +203,38 @@ fn load_session(path: &Path) -> Result<(Arc<Mutex<Session>>, ModelParams)> {
 
 /// Separate vocals from `shared` using the local MDX-Net ONNX model, returning interleaved
 /// 44.1 kHz stereo `f32` instrumental samples.
-pub fn separate_vocals(http: &reqwest::Client, data_dir: &Path, shared: &Arc<Shared>, cancel: &AtomicBool) -> Result<Arc<Vec<f32>>> {
-    let model = ensure_model(http, data_dir, cancel)?;
+pub fn separate_vocals(
+    http: &reqwest::Client,
+    data_dir: &Path,
+    shared: &Arc<Shared>,
+    cancel: &AtomicBool,
+    progress: &Progress,
+) -> Result<Arc<Vec<f32>>> {
+    let model = ensure_model(http, data_dir, cancel, progress)?;
     if cancel.load(Ordering::Relaxed) {
         bail!("canceled");
     }
 
+    progress.set(Stage::Loading, 0);
+    let (session, params) = load_session(&model)?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("canceled");
+    }
+
+    progress.set(Stage::Separating, 0);
     let (left, right) = decode_to_stereo_44100(shared, cancel)?;
     if left.is_empty() {
         bail!("empty audio");
     }
 
-    let (session, params) = load_session(&model)?;
-    let (inst_l, inst_r) = run_mdx_net(&session, params, &left, &right, cancel)?;
+    let (inst_l, inst_r) = run_mdx_net(&session, params, &left, &right, cancel, progress)?;
 
     let mut interleaved = Vec::with_capacity(inst_l.len() * 2);
     for (l, r) in inst_l.into_iter().zip(inst_r) {
         interleaved.push(l.clamp(-1.0, 1.0));
         interleaved.push(r.clamp(-1.0, 1.0));
     }
+    progress.set(Stage::Separating, 100);
     Ok(Arc::new(interleaved))
 }
 
@@ -229,6 +299,7 @@ fn run_mdx_net(
     left: &[f32],
     right: &[f32],
     cancel: &AtomicBool,
+    progress: &Progress,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     let n_fft = params.n_fft;
     let dim_f = params.dim_f;
@@ -369,6 +440,9 @@ fn run_mdx_net(
             norm[pos + i] += blend;
         }
 
+        let pct = ((end as u64 * 100) / total_len.max(1) as u64).min(99) as u8;
+        progress.set(Stage::Separating, pct);
+
         if end == total_len {
             break;
         }
@@ -408,7 +482,8 @@ mod tests {
         let left: Vec<f32> = (0..44_100).map(|i| (TAU * 440.0 * i as f32 / 44_100.0).sin() * 0.2).collect();
         let right = left.clone();
         let cancel = AtomicBool::new(false);
-        let (out_l, out_r) = run_mdx_net(&sess, params, &left, &right, &cancel).expect("run mdx-net");
+        let progress = Progress::default();
+        let (out_l, out_r) = run_mdx_net(&sess, params, &left, &right, &cancel, &progress).expect("run mdx-net");
         assert_eq!(out_l.len(), left.len());
         assert_eq!(out_r.len(), right.len());
     }

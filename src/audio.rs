@@ -190,6 +190,10 @@ impl AudioStatus {
         self.started_gen.load(Ordering::Acquire)
     }
 
+    pub fn set_karaoke_dsp(&self, on: bool) {
+        self.stereo.set_karaoke_dsp(on);
+    }
+
     fn set_current_shared(&self, shared: Option<Arc<Shared>>) {
         *self.current_shared.lock().unwrap() = shared;
     }

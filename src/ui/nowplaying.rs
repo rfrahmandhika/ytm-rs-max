@@ -1363,6 +1363,9 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             ui.painter().rect_stroke(art, cr, egui::Stroke::new(cs.outline[0], theme::with_alpha(Color32::WHITE, cs.outline[1])), egui::StrokeKind::Inside);
         }
     }
+    if app.recorder.active() {
+        paint_recording_watermark(app, ui, art, now);
+    }
     // Below the header, whose buttons a tall cover would otherwise sit on top of; a disc only
     // answers on the disc, not in the corners of its square.
     let hit = art.with_min_y(art.top().max(col.top()));
@@ -2456,17 +2459,58 @@ fn options_menu(app: &mut App, ui: &mut Ui, track: &crate::model::Track, lyrics:
     open
 }
 
-/// Toggle AI vocal removal (Karaoke mode) for the playing song.
+/// Paint the user's custom watermark roaming randomly inside the cover art box during recording.
+fn paint_recording_watermark(app: &mut App, ui: &Ui, art: Rect, now: f64) {
+    let wm = crate::recorder::watermark();
+    let text = wm.text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let inner = art.shrink(10.0);
+    if inner.width() < 20.0 || inner.height() < 20.0 {
+        return;
+    }
+    let font = theme::semibold(wm.size);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font, Color32::WHITE);
+    let text_size = galley.size();
+    let offset = app.recorder.watermark_motion.step(now, inner.size(), text_size, wm.speed);
+    let pos = inner.min + offset;
+    let painter = ui.painter_at(art);
+    let shadow_color = theme::with_alpha(Color32::BLACK, (wm.opacity * 0.7).clamp(0.0, 1.0));
+    let text_color = theme::with_alpha(Color32::WHITE, wm.opacity);
+    painter.galley(pos + vec2(1.5, 1.5), galley.clone(), shadow_color);
+    painter.galley(pos, galley, text_color);
+}
+
+/// Choose vocal removal model (Off, Real-time DSP, or MDX-Net AI) for Karaoke mode.
 fn karaoke_row(app: &mut App, ui: &mut Ui) {
-    let busy = app.karaoke_busy.is_some();
-    let label = if busy {
-        crate::tr!("player-karaoke-preparing")
+    use crate::karaoke_audio::KaraokeModel;
+    let status = if let Some(msg) = app.karaoke_progress_text() {
+        msg
     } else {
-        crate::tr!("player-karaoke-mode")
+        match app.karaoke_model {
+            KaraokeModel::Off => crate::tr!("player-karaoke-off").to_owned(),
+            KaraokeModel::Dsp => crate::tr!("player-karaoke-dsp").to_owned(),
+            KaraokeModel::MdxNet => crate::tr!("player-karaoke-mdx").to_owned(),
+        }
     };
-    if widgets::menu_choice(ui, label, app.karaoke_mode) {
-        app.toggle_karaoke();
-        ui.close();
+    let mut pick: Option<KaraokeModel> = None;
+    submenu_row(ui, crate::tr!("player-karaoke-mode"), &status, None, None, true, |ui| {
+        widgets::menu_body(ui, 220.0);
+        for model in KaraokeModel::ALL {
+            let label = match model {
+                KaraokeModel::Off => crate::tr!("player-karaoke-off"),
+                KaraokeModel::Dsp => crate::tr!("player-karaoke-dsp"),
+                KaraokeModel::MdxNet => crate::tr!("player-karaoke-mdx"),
+            };
+            if widgets::menu_choice(ui, label, app.karaoke_model == model) {
+                pick = Some(model);
+                ui.close();
+            }
+        }
+    });
+    if let Some(model) = pick {
+        app.set_karaoke_model(model);
     }
 }
 

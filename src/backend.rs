@@ -120,7 +120,7 @@ pub enum Req {
     /// The animated cover standing in for a song's cover, if it has one.
     Canvas(Track),
     /// Remove vocals from the active track locally using the ONNX MDX-Net model (Karaoke mode).
-    SeparateVocals { track_id: String, generation: u64, shared: Arc<Shared>, cancel: Arc<AtomicBool> },
+    SeparateVocals { track_id: String, generation: u64, shared: Arc<Shared>, cancel: Arc<AtomicBool>, progress: Arc<crate::karaoke_audio::Progress> },
     /// Resolve and download a track ahead of time so skipping to it is instant.
     Prefetch { video_id: String, song_of: Option<Track> },
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
@@ -1680,11 +1680,11 @@ impl Backend {
                 }
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },
                 Req::Canvas(track) => Resp::Canvas { clip: crate::canvas::find(&self.http(), &self.data_dir, &track).await, video_id: track.id },
-                Req::SeparateVocals { track_id, generation, shared, cancel } => {
+                Req::SeparateVocals { track_id, generation, shared, cancel, progress } => {
                     let http = self.http();
                     let data_dir = self.data_dir.clone();
                     let res = tokio::task::spawn_blocking(move || {
-                        crate::karaoke_audio::separate_vocals(&http, &data_dir, &shared, &cancel)
+                        crate::karaoke_audio::separate_vocals(&http, &data_dir, &shared, &cancel, &progress)
                     })
                     .await;
                     match res {

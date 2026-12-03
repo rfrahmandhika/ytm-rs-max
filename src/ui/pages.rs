@@ -2917,6 +2917,46 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
         if let Some(m) = pick {
             crate::recorder::set_mode(m);
         }
+        divider(ui);
+        let mut wm = crate::recorder::watermark();
+        let mut wm_changed = false;
+        setting_row(ui, tr!("settings-record-watermark-text"), Some(tr!("settings-record-watermark-text-desc")), |ui| {
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut wm.text)
+                    .desired_width(180.0)
+                    .hint_text(tr!("settings-record-watermark-placeholder")),
+            );
+            if resp.changed() {
+                wm_changed = true;
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-record-watermark-size"), None, |ui| {
+            let mut sz = wm.size.round() as u32;
+            if ui.add(egui::Slider::new(&mut sz, 10..=48).suffix(" px")).changed() {
+                wm.size = sz as f32;
+                wm_changed = true;
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-record-watermark-opacity"), None, |ui| {
+            let mut op = (wm.opacity * 100.0).round() as u32;
+            if ui.add(egui::Slider::new(&mut op, 5..=100).suffix("%")).changed() {
+                wm.opacity = op as f32 / 100.0;
+                wm_changed = true;
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-record-watermark-speed"), None, |ui| {
+            let mut sp = wm.speed.round() as u32;
+            if ui.add(egui::Slider::new(&mut sp, 0..=240).suffix(" px/s")).changed() {
+                wm.speed = sp as f32;
+                wm_changed = true;
+            }
+        });
+        if wm_changed {
+            crate::recorder::set_watermark(wm);
+        }
     });
     settings_section(ui, tr!("settings-lyrics-timing"), None, None, |ui| {
         // Offsets: seconds taken off the lyrics clock, as the extension's dock sets them.

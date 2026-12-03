@@ -43,6 +43,7 @@ pub(super) struct Session {
     awaiting_shot: Arc<AtomicBool>,
     locked_size: Arc<Mutex<Option<(u32, u32)>>>,
     last_shot_at: f64,
+    pub(super) watermark_motion: recorder::WatermarkMotion,
     tx: Option<Sender<FrameMsg>>,
     done_rx: Option<Receiver<Outcome>>,
 }
@@ -64,6 +65,7 @@ impl Default for Session {
             awaiting_shot: Arc::new(AtomicBool::new(false)),
             locked_size: Arc::new(Mutex::new(None)),
             last_shot_at: -1.0,
+            watermark_motion: recorder::WatermarkMotion::default(),
             tx: None,
             done_rx: None,
         }
@@ -189,6 +191,7 @@ pub(super) fn start(app: &mut App, ctx: &egui::Context, mode_override: Option<Mo
         awaiting_shot: Arc::new(AtomicBool::new(false)),
         locked_size: Arc::new(Mutex::new(None)),
         last_shot_at: -1.0,
+        watermark_motion: recorder::WatermarkMotion::default(),
         tx: Some(tx),
         done_rx: Some(done_rx),
     };

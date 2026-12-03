@@ -85,11 +85,18 @@ impl Settings {
 
 /// What the UI wants, read by the device's thread. The default is neutral.
 #[derive(Default)]
-pub struct StereoParams(AtomicU32);
+pub struct StereoParams {
+    bits: AtomicU32,
+    karaoke_dsp: std::sync::atomic::AtomicBool,
+}
 
 impl StereoParams {
     pub fn set(&self, s: Settings) {
-        self.0.store(s.to_bits(), Ordering::Relaxed);
+        self.bits.store(s.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn set_karaoke_dsp(&self, on: bool) {
+        self.karaoke_dsp.store(on, Ordering::Relaxed);
     }
 }
 
@@ -159,6 +166,12 @@ pub struct Stereo {
     mono: f32,
     pan: f32,
     gains: [f32; 2],
+    karaoke_want: bool,
+    karaoke: f32,
+    lp_lo: f32,
+    lp_hi: f32,
+    a_lo: f32,
+    a_hi: f32,
     /// Neutral and at rest: frames pass as they are.
     idle: bool,
 }
@@ -166,6 +179,9 @@ pub struct Stereo {
 impl Stereo {
     pub fn new(params: Arc<StereoParams>, rate: u32) -> Self {
         let rate = rate.max(1) as f64;
+        // 1-pole low-pass coefficients at 180 Hz (preserve bass/kick) and 7000 Hz (preserve air/hi-hats).
+        let a_lo = (1.0 - (-2.0 * PI * 180.0 / rate).exp()) as f32;
+        let a_hi = (1.0 - (-2.0 * PI * 7000.0 / rate).exp()) as f32;
         let mut s = Self {
             params,
             rate,
@@ -179,20 +195,28 @@ impl Stereo {
             mono: 0.0,
             pan: 0.0,
             gains: [1.0; 2],
+            karaoke_want: false,
+            karaoke: 0.0,
+            lp_lo: 0.0,
+            lp_hi: 0.0,
+            a_lo,
+            a_hi,
             idle: false,
         };
         // A device opened mid-song starts at the settings, not gliding to them.
         s.read();
         s.set_crossfeed();
         (s.mix, s.mono, s.pan) = s.targets();
+        s.karaoke = if s.karaoke_want { 1.0 } else { 0.0 };
         s.gains = balance_gains(s.pan);
         s.glide();
         s
     }
 
     fn read(&mut self) {
-        self.bits = self.params.0.load(Ordering::Relaxed);
+        self.bits = self.params.bits.load(Ordering::Relaxed);
         self.want = Settings::from_bits(self.bits);
+        self.karaoke_want = self.params.karaoke_dsp.load(Ordering::Relaxed);
         self.idle = false;
     }
 
@@ -223,6 +247,7 @@ impl Stereo {
         let (mix, mono, pan) = self.targets();
         step(&mut self.mix, mix, self.step);
         step(&mut self.mono, mono, self.step);
+        step(&mut self.karaoke, if self.karaoke_want { 1.0 } else { 0.0 }, self.step);
         if self.pan != pan {
             // All the way across in one ramp's time.
             step(&mut self.pan, pan, self.step * 2.0);
@@ -232,7 +257,11 @@ impl Stereo {
             // Fresh for when it comes back up.
             self.delays = Delays::default();
         }
-        self.idle = self.want == Settings::default() && self.coefs.is_none() && self.mono == 0.0 && self.pan == 0.0;
+        if self.karaoke == 0.0 {
+            self.lp_lo = 0.0;
+            self.lp_hi = 0.0;
+        }
+        self.idle = self.want == Settings::default() && !self.karaoke_want && self.coefs.is_none() && self.mono == 0.0 && self.pan == 0.0 && self.karaoke == 0.0;
     }
 
     /// What crossfeed makes of the frame.
@@ -263,7 +292,9 @@ impl Stereo {
 
     /// One frame, its channels in the device's order (front left and right first).
     pub fn process(&mut self, frame: &mut [f32]) {
-        if self.params.0.load(Ordering::Relaxed) != self.bits {
+        if self.params.bits.load(Ordering::Relaxed) != self.bits
+            || self.params.karaoke_dsp.load(Ordering::Relaxed) != self.karaoke_want
+        {
             self.read();
         }
         if self.idle {
@@ -272,6 +303,20 @@ impl Stereo {
         let [l, r, ..] = frame else { return };
         self.glide();
         let mut x = [*l, *r];
+        if self.karaoke > 0.0 {
+            let mid = 0.5 * (x[0] + x[1]);
+            let side = 0.5 * (x[0] - x[1]);
+            self.lp_lo += self.a_lo * (mid - self.lp_lo);
+            self.lp_hi += self.a_hi * (mid - self.lp_hi);
+            if self.lp_lo.abs() < 1e-20 { self.lp_lo = 0.0; }
+            if self.lp_hi.abs() < 1e-20 { self.lp_hi = 0.0; }
+            let mid_low = self.lp_lo;
+            let mid_high = mid - self.lp_hi;
+            let mid_vocal = mid - mid_low - mid_high;
+            let mid_wet = mid_low + mid_high + 0.08 * mid_vocal;
+            let wet = [mid_wet + side, mid_wet - side];
+            x = std::array::from_fn(|i| x[i] + self.karaoke * (wet[i] - x[i]));
+        }
         if self.mix > 0.0
             && let Some(c) = self.coefs
         {

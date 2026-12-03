@@ -890,9 +890,9 @@ pub struct App {
     recognizing: recognize::Recognizing,
     /// Clean 16:9 lyrics video recorder session.
     recorder: recorder::Session,
-    /// AI Karaoke mode (vocals removed via local MDX-Net ONNX model).
-    karaoke_mode: bool,
-    karaoke_busy: Option<(String, u64, Arc<AtomicBool>)>,
+    /// Karaoke vocal removal model (Off, Real-time DSP, or MDX-Net AI).
+    karaoke_model: crate::karaoke_audio::KaraokeModel,
+    karaoke_busy: Option<(String, u64, Arc<AtomicBool>, Arc<crate::karaoke_audio::Progress>)>,
     karaoke_cache: Option<(String, Arc<Vec<f32>>)>,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
@@ -1038,9 +1038,16 @@ impl App {
             crate::downloads::FileFormat::from_key(&get("download_format").unwrap_or_default()),
             get("download_opus_only").is_some_and(|v| v == "1"),
         );
+        let wm_default = crate::recorder::Watermark::default();
         crate::recorder::init(
             &get("record_dir").unwrap_or_default(),
             crate::recorder::Mode::from_key(&get("record_mode").unwrap_or_default()),
+            crate::recorder::Watermark {
+                text: get("record_watermark_text").unwrap_or_default(),
+                size: get("record_watermark_size").and_then(|v| v.parse().ok()).unwrap_or(wm_default.size),
+                opacity: get("record_watermark_opacity").and_then(|v| v.parse().ok()).unwrap_or(wm_default.opacity),
+                speed: get("record_watermark_speed").and_then(|v| v.parse().ok()).unwrap_or(wm_default.speed),
+            },
         );
         crate::lastfm::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
@@ -1390,7 +1397,7 @@ impl App {
             recognize: crate::recognize::Recognizer::new(),
             recognizing: Default::default(),
             recorder: Default::default(),
-            karaoke_mode: false,
+            karaoke_model: Default::default(),
             karaoke_busy: None,
             karaoke_cache: None,
             jam: Default::default(),
@@ -1874,51 +1881,83 @@ impl App {
         self.storage.clear(ctx, self.backend.data_dir(), keep_updates);
     }
 
-    pub(super) fn toggle_karaoke(&mut self) {
-        self.karaoke_mode = !self.karaoke_mode;
-        if let Some((_, _, cancel)) = self.karaoke_busy.take() {
+    pub(super) fn set_karaoke_model(&mut self, model: crate::karaoke_audio::KaraokeModel) {
+        use crate::karaoke_audio::KaraokeModel;
+        if self.karaoke_model == model {
+            return;
+        }
+        let was = self.karaoke_model;
+        self.karaoke_model = model;
+        if let Some((_, _, cancel, _)) = self.karaoke_busy.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if !self.karaoke_mode {
-            // Restore the original vocal+instrumental stream at the current playback position.
-            if let Some(shared) = self.audio.status.current_shared()
-                && let Ok(dec) = crate::stream::decoder(shared, true)
-            {
-                self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation: self.generation, decoder: dec });
-            }
-            self.toast(crate::tr!("karaoke-off"));
-            return;
-        }
-        let Some(track) = self.current().cloned() else {
-            self.karaoke_mode = false;
-            return;
-        };
-        if let Some((cached_id, samples)) = &self.karaoke_cache
-            && *cached_id == track.id
+        self.audio.status.set_karaoke_dsp(model == KaraokeModel::Dsp);
+        // If leaving MDX-Net, restore the original vocal+instrumental stream at the current position.
+        if was == KaraokeModel::MdxNet
+            && model != KaraokeModel::MdxNet
+            && let Some(shared) = self.audio.status.current_shared()
+            && let Ok(dec) = crate::stream::decoder(shared, true)
         {
-            let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
-                samples.clone(),
-                crate::karaoke_audio::TARGET_RATE,
-            ));
             self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation: self.generation, decoder: dec });
-            self.toast(crate::tr!("karaoke-ready"));
-            return;
         }
-        self.toast(crate::tr!("karaoke-preparing"));
-        self.sync_karaoke();
+        match model {
+            KaraokeModel::Off => {
+                self.toast(crate::tr!("karaoke-off"));
+            }
+            KaraokeModel::Dsp => {
+                self.toast(crate::tr!("karaoke-ready-dsp"));
+            }
+            KaraokeModel::MdxNet => {
+                let Some(track) = self.current().cloned() else {
+                    self.karaoke_model = KaraokeModel::Off;
+                    return;
+                };
+                if let Some((cached_id, samples)) = &self.karaoke_cache
+                    && *cached_id == track.id
+                {
+                    let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
+                        samples.clone(),
+                        crate::karaoke_audio::TARGET_RATE,
+                    ));
+                    self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation: self.generation, decoder: dec });
+                    self.toast(crate::tr!("karaoke-ready-mdx"));
+                    return;
+                }
+                self.toast(crate::tr!("karaoke-preparing"));
+            }
+        }
     }
 
-    fn sync_karaoke(&mut self) {
-        if !self.karaoke_mode {
+    pub(super) fn karaoke_progress_text(&self) -> Option<String> {
+        use crate::karaoke_audio::Stage;
+        let (_, _, _, progress) = self.karaoke_busy.as_ref()?;
+        let (stage, pct) = progress.get();
+        let text = match stage {
+            Stage::Idle => crate::tr!("karaoke-preparing").to_owned(),
+            Stage::Downloading => crate::tr!("karaoke-progress-downloading", percent = pct),
+            Stage::Loading => crate::tr!("karaoke-progress-loading").to_owned(),
+            Stage::Separating => crate::tr!("karaoke-progress-separating", percent = pct),
+        };
+        Some(text)
+    }
+
+    fn sync_karaoke(&mut self, ctx: &egui::Context, now: f64) {
+        use crate::karaoke_audio::KaraokeModel;
+        if self.karaoke_model != KaraokeModel::MdxNet {
             return;
+        }
+        // Keep the live progress toast visible and up to date while MDX-Net is downloading/loading/separating.
+        if let Some(msg) = self.karaoke_progress_text() {
+            self.toast = Some((msg, now));
+            ctx.request_repaint_after(Duration::from_millis(150));
         }
         let Some(track) = self.current().cloned() else { return };
         let generation = self.generation;
-        if self.karaoke_busy.as_ref().is_some_and(|(id, g, _)| *id == track.id && *g == generation) {
+        if self.karaoke_busy.as_ref().is_some_and(|(id, g, _, _)| *id == track.id && *g == generation) {
             return;
         }
         // Cancel stale separation from a previous song.
-        if let Some((_, _, cancel)) = self.karaoke_busy.take() {
+        if let Some((_, _, cancel, _)) = self.karaoke_busy.take() {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some((cached_id, samples)) = &self.karaoke_cache
@@ -1936,12 +1975,14 @@ impl App {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
-        self.karaoke_busy = Some((track.id.clone(), generation, cancel.clone()));
+        let progress = Arc::new(crate::karaoke_audio::Progress::default());
+        self.karaoke_busy = Some((track.id.clone(), generation, cancel.clone(), progress.clone()));
         self.backend.request(Req::SeparateVocals {
             track_id: track.id,
             generation,
             shared,
             cancel,
+            progress,
         });
     }
 }
@@ -2131,7 +2172,7 @@ impl eframe::App for App {
         }
         recognize::tick(self, ctx);
         recorder::tick(self, ctx, now);
-        self.sync_karaoke();
+        self.sync_karaoke(ctx, now);
         // Frame pacing: idle costs nothing. The background drifts slowly, so ~15 fps
         // reads as smooth on pages; the now-playing view and a page showing the playing
         // row's bars run at 30 fps, and the synced lyrics ask for 60 while they animate
@@ -2610,6 +2651,11 @@ impl eframe::App for App {
         let rec_folder = crate::recorder::folder();
         storage.set_string("record_dir", if rec_folder == crate::recorder::default_folder() { String::new() } else { rec_folder.display().to_string() });
         storage.set_string("record_mode", crate::recorder::mode().key().to_owned());
+        let wm = crate::recorder::watermark();
+        storage.set_string("record_watermark_text", wm.text);
+        storage.set_string("record_watermark_size", format!("{:.1}", wm.size));
+        storage.set_string("record_watermark_opacity", format!("{:.2}", wm.opacity));
+        storage.set_string("record_watermark_speed", format!("{:.1}", wm.speed));
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         storage.set_string("language", self.language.clone().unwrap_or_default());

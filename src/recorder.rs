@@ -38,13 +38,125 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct Watermark {
+    pub text: String,
+    pub size: f32,
+    pub opacity: f32,
+    pub speed: f32,
+}
+
+impl Default for Watermark {
+    fn default() -> Self {
+        Self { text: String::new(), size: 18.0, opacity: 0.45, speed: 45.0 }
+    }
+}
+
+/// Random-direction bouncing motion for the watermark inside the cover art box.
+pub struct WatermarkMotion {
+    pos: Option<egui::Vec2>,
+    dir: egui::Vec2,
+    last_t: Option<f64>,
+    rng: u64,
+}
+
+impl Default for WatermarkMotion {
+    fn default() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64)
+            | 1;
+        let mut m = Self { pos: None, dir: egui::vec2(0.8, 0.6), last_t: None, rng: seed };
+        let angle = m.next_f32() * std::f32::consts::TAU;
+        m.dir = egui::vec2(angle.cos(), angle.sin()).normalized();
+        m
+    }
+}
+
+impl WatermarkMotion {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x.max(1);
+        x
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        (self.next_u64() >> 40) as f32 / ((1u64 << 24) as f32)
+    }
+
+    fn jitter_dir(&mut self) {
+        let angle = self.dir.y.atan2(self.dir.x);
+        let delta = (self.next_f32() - 0.5) * 0.6; // +/- ~17 deg
+        let a = angle + delta;
+        let mut d = egui::vec2(a.cos(), a.sin());
+        // Avoid near-horizontal/vertical grazing loops.
+        if d.x.abs() < 0.25 {
+            d.x = 0.25_f32.copysign(d.x);
+        }
+        if d.y.abs() < 0.25 {
+            d.y = 0.25_f32.copysign(d.y);
+        }
+        self.dir = d.normalized();
+    }
+
+    /// Advance the watermark position inside `bounds` (top-left offset of the text box).
+    pub fn step(&mut self, now: f64, bounds: egui::Vec2, text_size: egui::Vec2, speed: f32) -> egui::Vec2 {
+        let max_x = (bounds.x - text_size.x).max(0.0);
+        let max_y = (bounds.y - text_size.y).max(0.0);
+        let mut p = match self.pos {
+            Some(p) => p,
+            None => egui::vec2(self.next_f32() * max_x, self.next_f32() * max_y),
+        };
+        let dt = match self.last_t {
+            Some(prev) => (now - prev).clamp(0.0, 0.1) as f32,
+            None => 0.0,
+        };
+        self.last_t = Some(now);
+
+        if speed > 0.0 && dt > 0.0 {
+            p += self.dir * speed * dt;
+            let mut bounced = false;
+            if p.x <= 0.0 {
+                p.x = 0.0;
+                self.dir.x = self.dir.x.abs();
+                bounced = true;
+            } else if p.x >= max_x {
+                p.x = max_x;
+                self.dir.x = -self.dir.x.abs();
+                bounced = true;
+            }
+            if p.y <= 0.0 {
+                p.y = 0.0;
+                self.dir.y = self.dir.y.abs();
+                bounced = true;
+            } else if p.y >= max_y {
+                p.y = max_y;
+                self.dir.y = -self.dir.y.abs();
+                bounced = true;
+            }
+            if bounced {
+                self.jitter_dir();
+            }
+        } else {
+            p.x = p.x.clamp(0.0, max_x);
+            p.y = p.y.clamp(0.0, max_y);
+        }
+        self.pos = Some(p);
+        p
+    }
+}
+
 struct Config {
     folder: PathBuf,
     mode: Mode,
+    watermark: Watermark,
 }
 
 static CONFIG: LazyLock<RwLock<Config>> = LazyLock::new(|| {
-    RwLock::new(Config { folder: default_folder(), mode: Mode::Realtime })
+    RwLock::new(Config { folder: default_folder(), mode: Mode::Realtime, watermark: Watermark::default() })
 });
 
 /// Videos/ytm-rs.
@@ -55,10 +167,16 @@ pub fn default_folder() -> PathBuf {
     base.join("ytm-rs")
 }
 
-pub fn init(folder: &str, mode: Mode) {
+pub fn init(folder: &str, mode: Mode, watermark: Watermark) {
     let mut cfg = CONFIG.write().unwrap();
     cfg.folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
     cfg.mode = mode;
+    cfg.watermark = Watermark {
+        text: watermark.text,
+        size: watermark.size.clamp(10.0, 48.0),
+        opacity: watermark.opacity.clamp(0.05, 1.0),
+        speed: watermark.speed.clamp(0.0, 240.0),
+    };
 }
 
 pub fn folder() -> PathBuf {
@@ -75,6 +193,19 @@ pub fn mode() -> Mode {
 
 pub fn set_mode(mode: Mode) {
     CONFIG.write().unwrap().mode = mode;
+}
+
+pub fn watermark() -> Watermark {
+    CONFIG.read().unwrap().watermark.clone()
+}
+
+pub fn set_watermark(watermark: Watermark) {
+    CONFIG.write().unwrap().watermark = Watermark {
+        text: watermark.text,
+        size: watermark.size.clamp(10.0, 48.0),
+        opacity: watermark.opacity.clamp(0.05, 1.0),
+        speed: watermark.speed.clamp(0.0, 240.0),
+    };
 }
 
 /// Ask for a new output folder on a background thread.
@@ -549,6 +680,24 @@ mod tests {
             assert_eq!(Mode::from_key(m.key()), m);
         }
         assert_eq!(Mode::from_key("unknown"), Mode::Realtime);
+    }
+
+    #[test]
+    fn watermark_motion_stays_within_bounds() {
+        let mut m = WatermarkMotion::default();
+        let bounds = egui::vec2(300.0, 300.0);
+        let text = egui::vec2(80.0, 24.0);
+        let p0 = m.step(0.0, bounds, text, 90.0);
+        let mut moved = false;
+        for step in 1..=200 {
+            let p = m.step(f64::from(step) * 0.05, bounds, text, 90.0);
+            assert!(p.x >= 0.0 && p.x <= bounds.x - text.x + 1e-3, "x out of bounds: {}", p.x);
+            assert!(p.y >= 0.0 && p.y <= bounds.y - text.y + 1e-3, "y out of bounds: {}", p.y);
+            if (p - p0).length() > 1.0 {
+                moved = true;
+            }
+        }
+        assert!(moved, "watermark should move over time");
     }
 
     #[test]

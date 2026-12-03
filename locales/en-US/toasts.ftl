@@ -77,6 +77,10 @@ record-failed = Recording failed: { $error }
 ## AI Karaoke mode
 
 karaoke-preparing = Removing vocals… (downloading model on first use)
-karaoke-ready = Karaoke mode on
 karaoke-off = Karaoke mode off
 karaoke-failed = Karaoke mode failed: { $error }
+karaoke-ready-dsp = Karaoke mode on (Real-time DSP)
+karaoke-ready-mdx = Karaoke mode on (MDX-Net)
+karaoke-progress-downloading = Downloading Karaoke model… { $percent }%
+karaoke-progress-loading = Loading Karaoke model…
+karaoke-progress-separating = Removing vocals… { $percent }%

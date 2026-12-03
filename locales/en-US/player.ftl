@@ -84,4 +84,6 @@ player-record-realtime = Real-time
 player-record-fast = Fast render
 player-record-open-folder = Open recordings folder
 player-karaoke-mode = Karaoke mode
-player-karaoke-preparing = Karaoke mode (preparing…)
+player-karaoke-off = Off
+player-karaoke-dsp = Real-time DSP
+player-karaoke-mdx = MDX-Net (AI)
