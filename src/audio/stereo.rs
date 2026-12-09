@@ -88,6 +88,7 @@ impl Settings {
 pub struct StereoParams {
     bits: AtomicU32,
     karaoke_dsp: std::sync::atomic::AtomicBool,
+    song_delay_ms: AtomicU32,
 }
 
 impl StereoParams {
@@ -97,6 +98,10 @@ impl StereoParams {
 
     pub fn set_karaoke_dsp(&self, on: bool) {
         self.karaoke_dsp.store(on, Ordering::Relaxed);
+    }
+
+    pub fn set_song_delay_ms(&self, ms: u32) {
+        self.song_delay_ms.store(ms.min(500), Ordering::Relaxed);
     }
 }
 
@@ -172,6 +177,9 @@ pub struct Stereo {
     lp_hi: f32,
     a_lo: f32,
     a_hi: f32,
+    song_delay_ms: u32,
+    delay_buf: Vec<[f32; 2]>,
+    delay_write: usize,
     /// Neutral and at rest: frames pass as they are.
     idle: bool,
 }
@@ -201,6 +209,9 @@ impl Stereo {
             lp_hi: 0.0,
             a_lo,
             a_hi,
+            song_delay_ms: 0,
+            delay_buf: Vec::new(),
+            delay_write: 0,
             idle: false,
         };
         // A device opened mid-song starts at the settings, not gliding to them.
@@ -217,6 +228,17 @@ impl Stereo {
         self.bits = self.params.bits.load(Ordering::Relaxed);
         self.want = Settings::from_bits(self.bits);
         self.karaoke_want = self.params.karaoke_dsp.load(Ordering::Relaxed);
+        let new_delay = self.params.song_delay_ms.load(Ordering::Relaxed).min(500);
+        if new_delay != self.song_delay_ms {
+            self.song_delay_ms = new_delay;
+            if new_delay > 0 && self.delay_buf.is_empty() {
+                let cap = ((self.rate * 0.55) as usize).max(1);
+                self.delay_buf = vec![[0.0; 2]; cap];
+                self.delay_write = 0;
+            } else if new_delay == 0 && !self.delay_buf.is_empty() {
+                self.delay_buf.fill([0.0; 2]);
+            }
+        }
         self.idle = false;
     }
 
@@ -261,7 +283,13 @@ impl Stereo {
             self.lp_lo = 0.0;
             self.lp_hi = 0.0;
         }
-        self.idle = self.want == Settings::default() && !self.karaoke_want && self.coefs.is_none() && self.mono == 0.0 && self.pan == 0.0 && self.karaoke == 0.0;
+        self.idle = self.want == Settings::default()
+            && !self.karaoke_want
+            && self.song_delay_ms == 0
+            && self.coefs.is_none()
+            && self.mono == 0.0
+            && self.pan == 0.0
+            && self.karaoke == 0.0;
     }
 
     /// What crossfeed makes of the frame.
@@ -294,6 +322,7 @@ impl Stereo {
     pub fn process(&mut self, frame: &mut [f32]) {
         if self.params.bits.load(Ordering::Relaxed) != self.bits
             || self.params.karaoke_dsp.load(Ordering::Relaxed) != self.karaoke_want
+            || self.params.song_delay_ms.load(Ordering::Relaxed).min(500) != self.song_delay_ms
         {
             self.read();
         }
@@ -328,7 +357,16 @@ impl Stereo {
             // Settled, exactly the same in each: the glide's sum rounds each its own way.
             x = if self.mono == 1.0 { [mid; 2] } else { x.map(|s| s + self.mono * (mid - s)) };
         }
-        (*l, *r) = (x[0] * self.gains[0], x[1] * self.gains[1]);
+        let mut out = [x[0] * self.gains[0], x[1] * self.gains[1]];
+        if self.song_delay_ms > 0 && !self.delay_buf.is_empty() {
+            let len = self.delay_buf.len();
+            let d = ((self.rate * self.song_delay_ms as f64 / 1000.0).round() as usize).clamp(1, len - 1);
+            self.delay_buf[self.delay_write] = out;
+            let read_idx = (self.delay_write + len - d) % len;
+            out = self.delay_buf[read_idx];
+            self.delay_write = (self.delay_write + 1) % len;
+        }
+        (*l, *r) = (out[0], out[1]);
     }
 }
 

@@ -121,9 +121,9 @@
     "artist_alpha": 0.75,
     "fullscreen_title_card": {
       "fill": 0.05,
-      "stroke": 0.15,
+      "stroke": 0.0,
       "radius": 20,
-      "dashed": true,
+      "dashed": false,
       "shadow": [20, 20, 0.1],
       "attached": true,
       "pad": 20

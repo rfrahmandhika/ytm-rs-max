@@ -149,14 +149,37 @@ impl WatermarkMotion {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThumbnailConfig {
+    pub auto_export: bool,
+    pub tag: String,
+    pub watermark: String,
+}
+
+impl Default for ThumbnailConfig {
+    fn default() -> Self {
+        Self {
+            auto_export: true,
+            tag: "KARAOKE VERSION".to_owned(),
+            watermark: "@PERMUSIKIN".to_owned(),
+        }
+    }
+}
+
 struct Config {
     folder: PathBuf,
     mode: Mode,
     watermark: Watermark,
+    thumbnail: ThumbnailConfig,
 }
 
 static CONFIG: LazyLock<RwLock<Config>> = LazyLock::new(|| {
-    RwLock::new(Config { folder: default_folder(), mode: Mode::Realtime, watermark: Watermark::default() })
+    RwLock::new(Config {
+        folder: default_folder(),
+        mode: Mode::Realtime,
+        watermark: Watermark::default(),
+        thumbnail: ThumbnailConfig::default(),
+    })
 });
 
 /// Videos/ytm-rs.
@@ -167,7 +190,7 @@ pub fn default_folder() -> PathBuf {
     base.join("ytm-rs")
 }
 
-pub fn init(folder: &str, mode: Mode, watermark: Watermark) {
+pub fn init(folder: &str, mode: Mode, watermark: Watermark, thumbnail: ThumbnailConfig) {
     let mut cfg = CONFIG.write().unwrap();
     cfg.folder = if folder.is_empty() { default_folder() } else { PathBuf::from(folder) };
     cfg.mode = mode;
@@ -177,6 +200,7 @@ pub fn init(folder: &str, mode: Mode, watermark: Watermark) {
         opacity: watermark.opacity.clamp(0.05, 1.0),
         speed: watermark.speed.clamp(0.0, 240.0),
     };
+    cfg.thumbnail = thumbnail;
 }
 
 pub fn folder() -> PathBuf {
@@ -206,6 +230,14 @@ pub fn set_watermark(watermark: Watermark) {
         opacity: watermark.opacity.clamp(0.05, 1.0),
         speed: watermark.speed.clamp(0.0, 240.0),
     };
+}
+
+pub fn thumbnail_config() -> ThumbnailConfig {
+    CONFIG.read().unwrap().thumbnail.clone()
+}
+
+pub fn set_thumbnail_config(thumbnail: ThumbnailConfig) {
+    CONFIG.write().unwrap().thumbnail = thumbnail;
 }
 
 /// Ask for a new output folder on a background thread.
@@ -306,27 +338,66 @@ pub fn sanitize_filename(input: &str) -> String {
     out.trim_matches(|c: char| c == ' ' || c == '.').to_owned()
 }
 
-/// Output path `<dir>/<Artist - Title>.mp4`, adding ` (2)` etc. if the file already exists.
-pub fn output_path(dir: &Path, artist: &str, title: &str) -> PathBuf {
+fn track_base_name(artist: &str, title: &str) -> String {
     let artist = sanitize_filename(artist);
     let title = sanitize_filename(title);
-    let base = match (artist.is_empty(), title.is_empty()) {
+    match (artist.is_empty(), title.is_empty()) {
         (false, false) => format!("{artist} - {title}"),
         (true, false) => title,
         (false, true) => artist,
         (true, true) => "recording".to_owned(),
-    };
-    let first = dir.join(format!("{base}.mp4"));
+    }
+}
+
+fn unique_file_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let first = dir.join(format!("{stem}.{ext}"));
     if !first.exists() {
         return first;
     }
     for n in 2..10_000u32 {
-        let candidate = dir.join(format!("{base} ({n}).mp4"));
+        let candidate = dir.join(format!("{stem} ({n}).{ext}"));
         if !candidate.exists() {
             return candidate;
         }
     }
     first
+}
+
+/// Output path `<dir>/<Artist - Title>.mp4`, adding ` (2)` etc. if the file already exists.
+pub fn output_path(dir: &Path, artist: &str, title: &str) -> PathBuf {
+    unique_file_path(dir, &track_base_name(artist, title), "mp4")
+}
+
+/// Companion thumbnail path `<dir>/<video_stem> - Thumbnail.png` next to a recorded video.
+pub fn thumbnail_path_for(video_path: &Path) -> PathBuf {
+    let dir = video_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = video_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("recording");
+    dir.join(format!("{stem} - Thumbnail.png"))
+}
+
+/// Standalone thumbnail output path `<dir>/<Artist - Title> - Thumbnail.png` (or ` (2)` etc.).
+pub fn thumbnail_output_path(dir: &Path, artist: &str, title: &str) -> PathBuf {
+    let base = track_base_name(artist, title);
+    unique_file_path(dir, &format!("{base} - Thumbnail"), "png")
+}
+
+/// Resize (if needed) to 1920x1080 and encode a captured RGBA thumbnail directly to PNG.
+/// Runs with zero external dependencies (no Python, Pillow, or ffmpeg).
+pub fn save_thumbnail_png(rgba: Vec<u8>, w: u32, h: u32, out_path: &Path) -> Result<PathBuf, String> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create thumbnail folder: {e}"))?;
+    }
+    let img = image::RgbaImage::from_raw(w, h, rgba).ok_or_else(|| "Invalid thumbnail buffer size".to_owned())?;
+    let fitted = if w != OUT_W || h != OUT_H {
+        image::imageops::resize(&img, OUT_W, OUT_H, image::imageops::FilterType::Lanczos3)
+    } else {
+        img
+    };
+    let rgb = image::DynamicImage::ImageRgba8(fitted).into_rgb8();
+    rgb.save_with_format(out_path, image::ImageFormat::Png).map_err(|e| format!("Couldn't save thumbnail: {e}"))?;
+    Ok(out_path.to_path_buf())
 }
 
 fn ffmpeg_cmd() -> Command {
@@ -352,9 +423,20 @@ pub fn ffmpeg_available() -> bool {
         .is_ok_and(|s| s.success())
 }
 
+pub enum KaraokeAudio {
+    Off,
+    Dsp,
+    MdxNet(Arc<crate::karaoke_audio::StreamingPcm>),
+}
+
 pub enum FrameMsg {
     Frame { rgba: Vec<u8>, w: u32, h: u32, song_secs: f64 },
-    Finish { shared: Option<Arc<Shared>>, cancel: bool },
+    Finish {
+        shared: Option<Arc<Shared>>,
+        karaoke: KaraokeAudio,
+        mic_audio: Option<crate::karaoke_mic::MicRecording>,
+        cancel: bool,
+    },
 }
 
 pub enum Outcome {
@@ -400,6 +482,7 @@ fn run_encoder(output: PathBuf, mode: Mode, rx: Receiver<FrameMsg>) -> Outcome {
     let dir = output.parent().unwrap_or_else(|| Path::new("."));
     let temp_video = TempFile(dir.join(format!(".ytm-rec-{pid}-{seq}-video.mp4")));
     let temp_audio = TempFile(dir.join(format!(".ytm-rec-{pid}-{seq}-audio.bin")));
+    let temp_mic = TempFile(dir.join(format!(".ytm-rec-{pid}-{seq}-mic.bin")));
 
     let mut child: Option<Child> = None;
     let mut stdin: Option<ChildStdin> = None;
@@ -407,13 +490,19 @@ fn run_encoder(output: PathBuf, mode: Mode, rx: Receiver<FrameMsg>) -> Outcome {
     let mut next_frame_idx: u64 = 0;
     let mut last_rgba: Option<Vec<u8>> = None;
     let mut locked_size: Option<(u32, u32)> = None;
-    let mut finish_req: Option<(Option<Arc<Shared>>, bool)> = None;
+    struct FinishReq {
+        shared: Option<Arc<Shared>>,
+        karaoke: KaraokeAudio,
+        mic_audio: Option<crate::karaoke_mic::MicRecording>,
+        cancel: bool,
+    }
+    let mut finish_req: Option<FinishReq> = None;
     let mut write_err: Option<String> = None;
 
     while let Ok(msg) = rx.recv() {
         match msg {
-            FrameMsg::Finish { shared, cancel } => {
-                finish_req = Some((shared, cancel));
+            FrameMsg::Finish { shared, karaoke, mic_audio, cancel } => {
+                finish_req = Some(FinishReq { shared, karaoke, mic_audio, cancel });
                 break;
             }
             FrameMsg::Frame { rgba, w, h, song_secs } => {
@@ -512,7 +601,12 @@ fn run_encoder(output: PathBuf, mode: Mode, rx: Receiver<FrameMsg>) -> Outcome {
         }
     }
 
-    let (shared, cancel) = finish_req.unwrap_or((None, true));
+    let FinishReq { shared, karaoke, mic_audio, cancel } = finish_req.unwrap_or(FinishReq {
+        shared: None,
+        karaoke: KaraokeAudio::Off,
+        mic_audio: None,
+        cancel: true,
+    });
     if cancel || frames_written == 0 {
         return Outcome::Canceled;
     }
@@ -521,6 +615,48 @@ fn run_encoder(output: PathBuf, mode: Mode, rx: Receiver<FrameMsg>) -> Outcome {
     }
     if !video_ok {
         return Outcome::Failed("ffmpeg failed to encode video".to_owned());
+    }
+
+    let sync_ms = crate::karaoke_mic::config().sync_ms;
+    let mic_input: Option<(&Path, u32)> = mic_audio
+        .as_ref()
+        .filter(|m| {
+            if m.stereo_pcm.is_empty() {
+                return false;
+            }
+            let shifted = shift_stereo_pcm(&m.stereo_pcm, m.sample_rate, sync_ms);
+            !shifted.is_empty() && write_f32_pcm(&temp_mic.0, &shifted)
+        })
+        .map(|m| (temp_mic.0.as_path(), m.sample_rate));
+
+    match karaoke {
+        KaraokeAudio::MdxNet(pcm) => {
+            let deadline = Instant::now() + Duration::from_secs(600);
+            while !pcm.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if write_streaming_pcm(&temp_audio.0, &pcm) {
+                match mux_pcm_audio(&temp_video.0, &temp_audio.0, crate::karaoke_audio::TARGET_RATE, mic_input, &output) {
+                    Ok(()) => return Outcome::Saved(output),
+                    Err(e) => return Outcome::Failed(e),
+                }
+            }
+        }
+        KaraokeAudio::Dsp => {
+            if let Some(s) = shared.as_ref() {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !s.is_complete() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if let Some(rate) = write_dsp_karaoke_pcm(&temp_audio.0, s) {
+                    match mux_pcm_audio(&temp_video.0, &temp_audio.0, rate, mic_input, &output) {
+                        Ok(()) => return Outcome::Saved(output),
+                        Err(e) => return Outcome::Failed(e),
+                    }
+                }
+            }
+        }
+        KaraokeAudio::Off => {}
     }
 
     // Wait briefly if the last blocks of the song's audio buffer are still arriving.
@@ -538,7 +674,14 @@ fn run_encoder(output: PathBuf, mode: Mode, rx: Receiver<FrameMsg>) -> Outcome {
         if let Err(e) = std::fs::write(&temp_audio.0, &bytes) {
             return Outcome::Failed(format!("Couldn't write temporary audio: {e}"));
         }
-        match mux_audio(&temp_video.0, &temp_audio.0, &output) {
+        match mux_audio(&temp_video.0, &temp_audio.0, mic_input, &output) {
+            Ok(()) => return Outcome::Saved(output),
+            Err(e) => return Outcome::Failed(e),
+        }
+    }
+
+    if let Some((mic_path, mic_rate)) = mic_input {
+        match mux_pcm_audio(&temp_video.0, mic_path, mic_rate, None, &output) {
             Ok(()) => return Outcome::Saved(output),
             Err(e) => return Outcome::Failed(e),
         }
@@ -593,27 +736,143 @@ fn spawn_video_ffmpeg(out: &Path, w: u32, h: u32) -> Result<(Child, ChildStdin),
     Ok((child, stdin))
 }
 
-fn mux_audio(video: &Path, audio: &Path, output: &Path) -> Result<(), String> {
-    let out = ffmpeg_cmd()
-        .args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+fn write_streaming_pcm(path: &Path, pcm: &crate::karaoke_audio::StreamingPcm) -> bool {
+    let Ok(file) = std::fs::File::create(path) else { return false };
+    let mut writer = std::io::BufWriter::new(file);
+    let mut block = Vec::new();
+    let mut idx = 0usize;
+    let mut wrote_any = false;
+    while pcm.read_block(idx, &mut block, 8192) {
+        if block.is_empty() {
+            break;
+        }
+        for &s in &block {
+            if writer.write_all(&s.to_le_bytes()).is_err() {
+                return false;
+            }
+        }
+        idx += block.len();
+        wrote_any = true;
+    }
+    writer.flush().is_ok() && wrote_any
+}
+
+fn write_dsp_karaoke_pcm(path: &Path, shared: &Arc<Shared>) -> Option<u32> {
+    use rodio::Source;
+    let dec = crate::stream::decoder(shared.clone(), false).ok()?;
+    let ch = dec.channels().get() as usize;
+    let rate = dec.sample_rate().get();
+    let params = Arc::new(crate::audio::stereo::StereoParams::default());
+    params.set_karaoke_dsp(true);
+    let mut stereo = crate::audio::stereo::Stereo::new(params, rate);
+
+    let file = std::fs::File::create(path).ok()?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut frame = Vec::with_capacity(ch.max(2));
+    let mut wrote_any = false;
+    for sample in dec {
+        frame.push(sample);
+        if frame.len() == ch {
+            let mut out = [frame[0], if ch >= 2 { frame[1] } else { frame[0] }];
+            stereo.process(&mut out);
+            writer.write_all(&out[0].to_le_bytes()).ok()?;
+            writer.write_all(&out[1].to_le_bytes()).ok()?;
+            frame.clear();
+            wrote_any = true;
+        }
+    }
+    writer.flush().ok()?;
+    wrote_any.then_some(rate)
+}
+
+fn shift_stereo_pcm(pcm: &[f32], sample_rate: u32, sync_ms: i32) -> std::borrow::Cow<'_, [f32]> {
+    if sync_ms == 0 || pcm.is_empty() {
+        return std::borrow::Cow::Borrowed(pcm);
+    }
+    let shift_frames = ((sync_ms.unsigned_abs() as usize) * (sample_rate as usize)) / 1000;
+    let shift_samples = shift_frames * 2;
+    if sync_ms > 0 {
+        // Positive offset: delay mic relative to the song by prepending silence.
+        let mut out = Vec::with_capacity(shift_samples + pcm.len());
+        out.resize(shift_samples, 0.0);
+        out.extend_from_slice(pcm);
+        std::borrow::Cow::Owned(out)
+    } else {
+        // Negative offset: advance mic relative to the song by trimming leading samples.
+        let start = shift_samples.min(pcm.len());
+        std::borrow::Cow::Borrowed(&pcm[start..])
+    }
+}
+
+fn write_f32_pcm(path: &Path, samples: &[f32]) -> bool {
+    let Ok(file) = std::fs::File::create(path) else { return false };
+    let mut writer = std::io::BufWriter::new(file);
+    for &s in samples {
+        if writer.write_all(&s.to_le_bytes()).is_err() {
+            return false;
+        }
+    }
+    writer.flush().is_ok()
+}
+
+fn mux_pcm_audio(video: &Path, pcm_audio: &Path, rate: u32, mic: Option<(&Path, u32)>, output: &Path) -> Result<(), String> {
+    let mut cmd = ffmpeg_cmd();
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
+        .arg(video)
+        .args(["-f", "f32le", "-ar", &rate.to_string(), "-ac", "2", "-i"])
+        .arg(pcm_audio);
+    if let Some((mic_path, mic_rate)) = mic {
+        cmd.args(["-f", "f32le", "-ar", &mic_rate.to_string(), "-ac", "2", "-i"])
+            .arg(mic_path)
+            .args([
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.98[aout]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+            ]);
+    } else {
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+    }
+    let out = cmd
+        .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Couldn't start ffmpeg for karaoke audio mux: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        Err(if msg.is_empty() { format!("ffmpeg mux exited with {}", out.status) } else { msg })
+    }
+}
+
+fn mux_audio(video: &Path, audio: &Path, mic: Option<(&Path, u32)>, output: &Path) -> Result<(), String> {
+    let mut cmd = ffmpeg_cmd();
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-i"])
         .arg(video)
         .arg("-i")
-        .arg(audio)
-        .args([
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-shortest",
-            "-movflags",
-            "+faststart",
-        ])
+        .arg(audio);
+    if let Some((mic_path, mic_rate)) = mic {
+        cmd.args(["-f", "f32le", "-ar", &mic_rate.to_string(), "-ac", "2", "-i"])
+            .arg(mic_path)
+            .args([
+                "-filter_complex",
+                "[1:a][2:a]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.98[aout]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+            ]);
+    } else {
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0"]);
+    }
+    let out = cmd
+        .args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest", "-movflags", "+faststart"])
         .arg(output)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -725,7 +984,7 @@ mod tests {
             }
             tx.send(FrameMsg::Frame { rgba, w, h, song_secs: f64::from(i) / f64::from(OUT_FPS) }).unwrap();
         }
-        tx.send(FrameMsg::Finish { shared: Some(shared), cancel: false }).unwrap();
+        tx.send(FrameMsg::Finish { shared: Some(shared), karaoke: KaraokeAudio::Off, mic_audio: None, cancel: false }).unwrap();
         drop(tx);
 
         let outcome = done_rx.recv().expect("encoder outcome");
@@ -749,6 +1008,147 @@ mod tests {
             Outcome::Canceled => panic!("unexpected cancel"),
             Outcome::Failed(e) => panic!("encode failed: {e}"),
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_and_mux_mp4_with_dsp_karaoke() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ytm-rs-rec-dsp-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("Test Artist - Karaoke DSP.mp4");
+        let _ = std::fs::remove_file(&out);
+
+        let opus = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/opus.webm")).expect("read opus fixture");
+        let shared = Shared::from_bytes(opus, 1000, None);
+
+        let (tx, done_rx) = spawn(out.clone(), Mode::Fast);
+        let (w, h) = (320u32, 180u32);
+        for i in 0..12u32 {
+            let rgba = vec![120u8; (w * h * 4) as usize];
+            tx.send(FrameMsg::Frame { rgba, w, h, song_secs: f64::from(i) / f64::from(OUT_FPS) }).unwrap();
+        }
+        tx.send(FrameMsg::Finish { shared: Some(shared), karaoke: KaraokeAudio::Dsp, mic_audio: None, cancel: false }).unwrap();
+        drop(tx);
+
+        match done_rx.recv().expect("encoder outcome") {
+            Outcome::Saved(p) => {
+                assert_eq!(p, out);
+                let meta = std::fs::metadata(&p).expect("mp4 exists");
+                assert!(meta.len() > 1024, "mp4 too small: {}", meta.len());
+            }
+            Outcome::Canceled => panic!("unexpected cancel"),
+            Outcome::Failed(e) => panic!("encode failed: {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_and_mux_mp4_with_mdx_karaoke() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ytm-rs-rec-mdx-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("Test Artist - Karaoke MDX.mp4");
+        let _ = std::fs::remove_file(&out);
+
+        let pcm = Arc::new(crate::karaoke_audio::StreamingPcm::new());
+        pcm.set_total_frames(44_100);
+        let samples: Vec<f32> = (0..44_100)
+            .flat_map(|i| {
+                let s = (std::f32::consts::TAU * 440.0 * i as f32 / 44_100.0).sin() * 0.2;
+                [s, s]
+            })
+            .collect();
+        pcm.push_interleaved(&samples);
+        pcm.finish();
+
+        let (tx, done_rx) = spawn(out.clone(), Mode::Fast);
+        let (w, h) = (320u32, 180u32);
+        for i in 0..12u32 {
+            let rgba = vec![80u8; (w * h * 4) as usize];
+            tx.send(FrameMsg::Frame { rgba, w, h, song_secs: f64::from(i) / f64::from(OUT_FPS) }).unwrap();
+        }
+        tx.send(FrameMsg::Finish { shared: None, karaoke: KaraokeAudio::MdxNet(pcm), mic_audio: None, cancel: false }).unwrap();
+        drop(tx);
+
+        match done_rx.recv().expect("encoder outcome") {
+            Outcome::Saved(p) => {
+                assert_eq!(p, out);
+                let meta = std::fs::metadata(&p).expect("mp4 exists");
+                assert!(meta.len() > 1024, "mp4 too small: {}", meta.len());
+            }
+            Outcome::Canceled => panic!("unexpected cancel"),
+            Outcome::Failed(e) => panic!("encode failed: {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encode_and_mux_mp4_with_mic_voice() {
+        if !ffmpeg_available() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("ytm-rs-rec-mic-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("Test Artist - Karaoke Mic.mp4");
+        let _ = std::fs::remove_file(&out);
+
+        let opus = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/opus.webm")).expect("read opus fixture");
+        let shared = Shared::from_bytes(opus, 1000, None);
+        let mic_pcm: Vec<f32> = (0..48_000)
+            .flat_map(|i| {
+                let s = (std::f32::consts::TAU * 330.0 * i as f32 / 48_000.0).sin() * 0.25;
+                [s, s]
+            })
+            .collect();
+        let mic = crate::karaoke_mic::MicRecording { sample_rate: 48_000, stereo_pcm: mic_pcm };
+
+        let (tx, done_rx) = spawn(out.clone(), Mode::Fast);
+        let (w, h) = (320u32, 180u32);
+        for i in 0..12u32 {
+            let rgba = vec![90u8; (w * h * 4) as usize];
+            tx.send(FrameMsg::Frame { rgba, w, h, song_secs: f64::from(i) / f64::from(OUT_FPS) }).unwrap();
+        }
+        tx.send(FrameMsg::Finish { shared: Some(shared), karaoke: KaraokeAudio::Dsp, mic_audio: Some(mic), cancel: false }).unwrap();
+        drop(tx);
+
+        match done_rx.recv().expect("encoder outcome") {
+            Outcome::Saved(p) => {
+                assert_eq!(p, out);
+                let meta = std::fs::metadata(&p).expect("mp4 exists");
+                assert!(meta.len() > 1024, "mp4 too small: {}", meta.len());
+            }
+            Outcome::Canceled => panic!("unexpected cancel"),
+            Outcome::Failed(e) => panic!("encode failed: {e}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thumbnail_paths_and_png_export() {
+        let dir = std::env::temp_dir().join(format!("ytm-rs-thumb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mp4 = dir.join("Denny Caknan - Negoro Angin.mp4");
+        assert_eq!(thumbnail_path_for(&mp4), dir.join("Denny Caknan - Negoro Angin - Thumbnail.png"));
+
+        let first = thumbnail_output_path(&dir, "Denny Caknan", "Negoro Angin");
+        assert_eq!(first, dir.join("Denny Caknan - Negoro Angin - Thumbnail.png"));
+
+        let (w, h) = (320u32, 180u32);
+        let rgba = vec![128u8; (w * h * 4) as usize];
+        let saved = save_thumbnail_png(rgba, w, h, &first).expect("save resized thumbnail png");
+        assert_eq!(saved, first);
+
+        let decoded = image::open(&first).expect("open saved png");
+        assert_eq!(decoded.width(), OUT_W);
+        assert_eq!(decoded.height(), OUT_H);
+
+        let second = thumbnail_output_path(&dir, "Denny Caknan", "Negoro Angin");
+        assert_eq!(second, dir.join("Denny Caknan - Negoro Angin - Thumbnail (2).png"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

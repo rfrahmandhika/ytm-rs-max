@@ -443,6 +443,16 @@ pub struct Channels {
 type ProxyTest = Option<Option<(bool, String)>>;
 type PickedCover = (String, anyhow::Result<Vec<u8>>);
 
+pub(super) struct KaraokeJob {
+    pub(super) track_id: String,
+    pub(super) generation: u64,
+    pub(super) cancel: Arc<AtomicBool>,
+    pub(super) progress: Arc<crate::karaoke_audio::Progress>,
+    pub(super) pcm: Arc<crate::karaoke_audio::StreamingPcm>,
+    pub(super) swapped: bool,
+    pub(super) started_at: f64,
+}
+
 pub struct App {
     backend: Backend,
     audio: AudioHandle,
@@ -892,8 +902,10 @@ pub struct App {
     recorder: recorder::Session,
     /// Karaoke vocal removal model (Off, Real-time DSP, or MDX-Net AI).
     karaoke_model: crate::karaoke_audio::KaraokeModel,
-    karaoke_busy: Option<(String, u64, Arc<AtomicBool>, Arc<crate::karaoke_audio::Progress>)>,
-    karaoke_cache: Option<(String, Arc<Vec<f32>>)>,
+    karaoke_busy: Option<KaraokeJob>,
+    karaoke_cache: Option<(String, Arc<crate::karaoke_audio::StreamingPcm>)>,
+    karaoke_active: Option<(String, u64)>,
+    mic_devices: Vec<String>,
     /// Listen together: the room we're in, if any.
     jam: jam::Session,
     signing_in: Arc<AtomicBool>,
@@ -1039,6 +1051,7 @@ impl App {
             get("download_opus_only").is_some_and(|v| v == "1"),
         );
         let wm_default = crate::recorder::Watermark::default();
+        let thumb_default = crate::recorder::ThumbnailConfig::default();
         crate::recorder::init(
             &get("record_dir").unwrap_or_default(),
             crate::recorder::Mode::from_key(&get("record_mode").unwrap_or_default()),
@@ -1048,7 +1061,30 @@ impl App {
                 opacity: get("record_watermark_opacity").and_then(|v| v.parse().ok()).unwrap_or(wm_default.opacity),
                 speed: get("record_watermark_speed").and_then(|v| v.parse().ok()).unwrap_or(wm_default.speed),
             },
+            crate::recorder::ThumbnailConfig {
+                auto_export: get("record_auto_thumbnail").is_none_or(|v| v == "1"),
+                tag: get("record_thumb_tag").unwrap_or(thumb_default.tag),
+                watermark: get("record_thumb_watermark").unwrap_or(thumb_default.watermark),
+            },
         );
+        let mic_def = crate::karaoke_mic::MicConfig::default();
+        crate::karaoke_mic::init(crate::karaoke_mic::MicConfig {
+            device_name: get("karaoke_mic_device").unwrap_or_default(),
+            preset: crate::karaoke_mic::MicEffectPreset::from_key(&get("karaoke_mic_preset").unwrap_or_default()),
+            gain: get("karaoke_mic_gain").and_then(|v| v.parse().ok()).unwrap_or(mic_def.gain),
+            echo_mix: get("karaoke_mic_echo").and_then(|v| v.parse().ok()).unwrap_or(mic_def.echo_mix),
+            echo_delay_ms: get("karaoke_mic_delay").and_then(|v| v.parse().ok()).unwrap_or(mic_def.echo_delay_ms),
+            echo_feedback: get("karaoke_mic_feedback").and_then(|v| v.parse().ok()).unwrap_or(mic_def.echo_feedback),
+            reverb_mix: get("karaoke_mic_reverb").and_then(|v| v.parse().ok()).unwrap_or(mic_def.reverb_mix),
+            noise_gate: get("karaoke_mic_gate").and_then(|v| v.parse().ok()).unwrap_or(mic_def.noise_gate),
+            warmth: get("karaoke_mic_warmth").and_then(|v| v.parse().ok()).unwrap_or(mic_def.warmth),
+            sync_ms: get("karaoke_audio_sync_ms").and_then(|v| v.parse().ok()).unwrap_or(0),
+            lyrics_sync_ms: get("karaoke_lyrics_sync_ms").and_then(|v| v.parse().ok()).unwrap_or(0),
+        });
+        let saved_dest = crate::destination::Destination::parse(&get("output_device").unwrap_or_default());
+        if let crate::destination::Destination::Local(id) = &saved_dest {
+            crate::karaoke_mic::set_output_device(id.clone());
+        }
         crate::lastfm::init(backend.data_dir());
         let logged_in = backend.is_logged_in();
         // Before any request: a song started at launch (dev hooks) must see this setting.
@@ -1230,6 +1266,7 @@ impl App {
             destination: crate::destination::Destination::parse(&get("output_device").unwrap_or_default()),
             destination_name: get("output_device_name").unwrap_or_default(),
             output_devices: Vec::new(),
+            mic_devices: Vec::new(),
             language,
             updater: None,
             storage: Default::default(),
@@ -1400,6 +1437,7 @@ impl App {
             karaoke_model: Default::default(),
             karaoke_busy: None,
             karaoke_cache: None,
+            karaoke_active: None,
             jam: Default::default(),
             toast: None,
             toast_after_unlike: None,
@@ -1413,6 +1451,7 @@ impl App {
             home_mood: false,
         };
         app.queue.hide_explicit = hide_explicit;
+        app.audio.status.set_song_delay_ms((-crate::karaoke_mic::config().sync_ms).max(0) as u32);
         app.find.hide_explicit = hide_explicit;
         app.find.sorts = get("list_sorts").and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
         app.request_liked(false);
@@ -1888,13 +1927,15 @@ impl App {
         }
         let was = self.karaoke_model;
         self.karaoke_model = model;
-        if let Some((_, _, cancel, _)) = self.karaoke_busy.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        let was_active = self.karaoke_active.take();
+        if let Some(job) = self.karaoke_busy.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.audio.status.set_karaoke_dsp(model == KaraokeModel::Dsp);
-        // If leaving MDX-Net, restore the original vocal+instrumental stream at the current position.
+        // If leaving MDX-Net after swapping, restore the original vocal+instrumental stream at the current position.
         if was == KaraokeModel::MdxNet
             && model != KaraokeModel::MdxNet
+            && was_active.is_some_and(|(_, g)| g == self.generation)
             && let Some(shared) = self.audio.status.current_shared()
             && let Ok(dec) = crate::stream::decoder(shared, true)
         {
@@ -1914,7 +1955,9 @@ impl App {
                 };
                 if let Some((cached_id, samples)) = &self.karaoke_cache
                     && *cached_id == track.id
+                    && self.audio.status.started_generation() == self.generation
                 {
+                    self.karaoke_active = Some((track.id.clone(), self.generation));
                     let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
                         samples.clone(),
                         crate::karaoke_audio::TARGET_RATE,
@@ -1930,8 +1973,8 @@ impl App {
 
     pub(super) fn karaoke_progress_text(&self) -> Option<String> {
         use crate::karaoke_audio::Stage;
-        let (_, _, _, progress) = self.karaoke_busy.as_ref()?;
-        let (stage, pct) = progress.get();
+        let job = self.karaoke_busy.as_ref()?;
+        let (stage, pct) = job.progress.get();
         let text = match stage {
             Stage::Idle => crate::tr!("karaoke-preparing").to_owned(),
             Stage::Downloading => crate::tr!("karaoke-progress-downloading", percent = pct),
@@ -1941,49 +1984,102 @@ impl App {
         Some(text)
     }
 
-    fn sync_karaoke(&mut self, ctx: &egui::Context, now: f64) {
+    fn sync_karaoke(&mut self, ctx: &egui::Context, _now: f64) {
         use crate::karaoke_audio::KaraokeModel;
         if self.karaoke_model != KaraokeModel::MdxNet {
             return;
         }
-        // Keep the live progress toast visible and up to date while MDX-Net is downloading/loading/separating.
-        if let Some(msg) = self.karaoke_progress_text() {
-            self.toast = Some((msg, now));
-            ctx.request_repaint_after(Duration::from_millis(150));
-        }
         let Some(track) = self.current().cloned() else { return };
         let generation = self.generation;
-        if self.karaoke_busy.as_ref().is_some_and(|(id, g, _, _)| *id == track.id && *g == generation) {
+        if let Some(job) = &mut self.karaoke_busy
+            && job.track_id == track.id
+            && job.generation == generation
+        {
+            ctx.request_repaint_after(Duration::from_millis(120));
+            if !job.swapped {
+                let pos_frames = (self.audio.status.position().as_secs_f64()
+                    * f64::from(crate::karaoke_audio::TARGET_RATE))
+                .round() as usize;
+                let start = job.pcm.start_frame();
+                let ready = job.pcm.ready_end_frames();
+                let total = job.pcm.total_frames();
+                let lead_frames = (crate::karaoke_audio::TARGET_RATE / 2) as usize;
+                let reached_target = (pos_frames >= start && ready >= pos_frames.saturating_add(lead_frames))
+                    || (total > 0 && ready >= total)
+                    || job.pcm.is_finished();
+                if reached_target && ready > start {
+                    job.swapped = true;
+                    self.karaoke_active = Some((track.id.clone(), generation));
+                    let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
+                        job.pcm.clone(),
+                        crate::karaoke_audio::TARGET_RATE,
+                    ));
+                    self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation, decoder: dec });
+                    self.toast(crate::tr!("karaoke-ready-mdx"));
+                }
+            }
+            return;
+        }
+        if self.karaoke_active.as_ref().is_some_and(|(id, g)| *id == track.id && *g == generation) {
             return;
         }
         // Cancel stale separation from a previous song.
-        if let Some((_, _, cancel, _)) = self.karaoke_busy.take() {
-            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(job) = self.karaoke_busy.take() {
+            job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        if let Some((cached_id, samples)) = &self.karaoke_cache
+        if self.audio.status.started_generation() != generation {
+            return;
+        }
+        if let Some((cached_id, pcm)) = &self.karaoke_cache
             && *cached_id == track.id
         {
+            self.karaoke_active = Some((track.id.clone(), generation));
             let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
-                samples.clone(),
+                pcm.clone(),
                 crate::karaoke_audio::TARGET_RATE,
             ));
             self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation, decoder: dec });
             return;
         }
         let Some(shared) = self.audio.status.current_shared() else { return };
-        if self.audio.status.started_generation() != generation {
-            return;
-        }
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(crate::karaoke_audio::Progress::default());
-        self.karaoke_busy = Some((track.id.clone(), generation, cancel.clone(), progress.clone()));
+        let pcm = Arc::new(crate::karaoke_audio::StreamingPcm::new());
+        self.karaoke_busy = Some(KaraokeJob {
+            track_id: track.id.clone(),
+            generation,
+            cancel: cancel.clone(),
+            progress: progress.clone(),
+            pcm: pcm.clone(),
+            swapped: false,
+            started_at: -1.0,
+        });
+        let mut start_pos = if self.recorder.active() {
+            Duration::ZERO
+        } else {
+            let lead_secs = if self.playing() {
+                if crate::karaoke_audio::session_cached() { 2 } else { 5 }
+            } else {
+                0
+            };
+            self.audio.status.position() + Duration::from_secs(lead_secs)
+        };
+        if !start_pos.is_zero()
+            && let Some(dur) = track.duration
+            && dur > 6
+        {
+            start_pos = start_pos.min(Duration::from_secs(dur.saturating_sub(6) as u64));
+        }
         self.backend.request(Req::SeparateVocals {
             track_id: track.id,
             generation,
             shared,
+            start_pos,
             cancel,
             progress,
+            pcm,
         });
+        ctx.request_repaint_after(Duration::from_millis(120));
     }
 }
 
@@ -2278,10 +2374,14 @@ impl eframe::App for App {
         dev::dev_probe(&ctx);
         if self.recorder.active() {
             titlebar::set_fullscreen(&ctx, true);
-            if !self.recorder.is_fast() {
+            if !self.recorder.is_fast() && !self.recorder.is_thumbnail() {
                 shell::background_clock(self, now);
             }
-            let canvas = nowplaying::recording_view(self, ui, screen, now);
+            let canvas = if self.recorder.is_thumbnail() {
+                nowplaying::thumbnail_view(self, ui, screen, now)
+            } else {
+                nowplaying::recording_view(self, ui, screen, now)
+            };
             recorder::after_draw(self, &ctx, screen, canvas, now);
             return;
         }
@@ -2289,6 +2389,7 @@ impl eframe::App for App {
             mini::video_pip(self, ui, now);
             // Any shape: by every edge and corner, unlike the strip.
             titlebar::resize_edges(&ctx);
+            shell::karaoke_progress(self, &ctx, now);
             shell::toast(self, &ctx, now);
             self.mini.fade_in(&ctx, now, Color32::BLACK);
             dev_screenshot(&ctx, now);
@@ -2307,6 +2408,7 @@ impl eframe::App for App {
                 mini::strip(self, ui, now);
                 titlebar::resize_sides(&ctx);
                 // "Sign in to like songs" and such: shown here too, not timed out unseen.
+                shell::karaoke_progress(self, &ctx, now);
                 shell::toast(self, &ctx, now);
                 self.mini.fade_in(&ctx, now, shell::base_color(self));
             }
@@ -2536,6 +2638,7 @@ impl eframe::App for App {
         notes::dialog(self, &ctx);
         shell::suggestions(self, &ctx);
         recognize::inline(self, &ctx);
+        shell::karaoke_progress(self, &ctx, now);
         shell::toast(self, &ctx, now);
 
         // Full screen may have come or gone this frame, and the buttons go with it.
@@ -2656,6 +2759,22 @@ impl eframe::App for App {
         storage.set_string("record_watermark_size", format!("{:.1}", wm.size));
         storage.set_string("record_watermark_opacity", format!("{:.2}", wm.opacity));
         storage.set_string("record_watermark_speed", format!("{:.1}", wm.speed));
+        let tc = crate::recorder::thumbnail_config();
+        storage.set_string("record_auto_thumbnail", b(tc.auto_export));
+        storage.set_string("record_thumb_tag", tc.tag);
+        storage.set_string("record_thumb_watermark", tc.watermark);
+        let mc = crate::karaoke_mic::config();
+        storage.set_string("karaoke_mic_device", mc.device_name);
+        storage.set_string("karaoke_mic_preset", mc.preset.key().to_owned());
+        storage.set_string("karaoke_mic_gain", format!("{:.2}", mc.gain));
+        storage.set_string("karaoke_mic_echo", format!("{:.2}", mc.echo_mix));
+        storage.set_string("karaoke_mic_delay", format!("{:.1}", mc.echo_delay_ms));
+        storage.set_string("karaoke_mic_feedback", format!("{:.2}", mc.echo_feedback));
+        storage.set_string("karaoke_mic_reverb", format!("{:.2}", mc.reverb_mix));
+        storage.set_string("karaoke_mic_gate", format!("{:.4}", mc.noise_gate));
+        storage.set_string("karaoke_mic_warmth", format!("{:.2}", mc.warmth));
+        storage.set_string("karaoke_audio_sync_ms", mc.sync_ms.to_string());
+        storage.set_string("karaoke_lyrics_sync_ms", mc.lyrics_sync_ms.to_string());
         storage.set_string("output_device", self.destination.key());
         storage.set_string("output_device_name", self.destination_name.clone());
         storage.set_string("language", self.language.clone().unwrap_or_default());

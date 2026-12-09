@@ -194,6 +194,11 @@ impl AudioStatus {
         self.stereo.set_karaoke_dsp(on);
     }
 
+    /// Delay song playback output by `0..=500` ms to align with a slower microphone.
+    pub fn set_song_delay_ms(&self, ms: u32) {
+        self.stereo.set_song_delay_ms(ms);
+    }
+
     fn set_current_shared(&self, shared: Option<Arc<Shared>>) {
         *self.current_shared.lock().unwrap() = shared;
     }
@@ -1397,6 +1402,11 @@ fn card(destination: &Destination) -> Option<&str> {
 }
 
 /// The picked device if it's connected, else the system default.
+pub(crate) fn target_output_device(preferred: Option<&str>) -> Option<rodio::cpal::Device> {
+    target(preferred)
+}
+
+/// The picked device if it's connected, else the system default.
 fn target(preferred: Option<&str>) -> Option<rodio::cpal::Device> {
     let host = rodio::cpal::default_host();
     if let Some(want) = preferred
@@ -1836,6 +1846,8 @@ fn run(
     };
     // Whether the playing decoder can seek in place (it indexed the whole file).
     let mut seekable = false;
+    // Active AI Karaoke PCM buffer, preserved across in-place seeks so Seek never reverts to vocals.
+    let mut karaoke_pcm: Option<(Arc<crate::karaoke_audio::StreamingPcm>, u32)> = None;
     // Long AAC files need an index before seeking. Prepare it while they play.
     let mut prepared_seek = Prepared::default();
     // Latest seek; a slower, older seek's decoder must not land after a newer one.
@@ -1955,6 +1967,7 @@ fn run(
                 }
                 status.set_current_shared(Some(s.clone()));
                 current = generation;
+                karaoke_pcm = None;
                 seekable = !at.is_zero();
                 // A new slot: a seek still being built for the last song keeps the old one.
                 prepared_seek = start_prepared_seek(&s, seekable);
@@ -2005,6 +2018,7 @@ fn run(
                         q.shared.cancel();
                     }
                     current = 0;
+                    karaoke_pcm = None;
                     continue;
                 }
                 let _ = status.staged_gen.compare_exchange(q.generation, 0, Ordering::AcqRel, Ordering::Relaxed);
@@ -2021,6 +2035,7 @@ fn run(
                 position_start = Duration::ZERO;
                 norm = q.norm;
                 seekable = false;
+                karaoke_pcm = None;
                 prepared_seek = start_prepared_seek(&q.shared, false);
                 quiet_from = None;
                 tail = None;
@@ -2069,6 +2084,16 @@ fn run(
             Ok(AudioCmd::SwapKaraoke { generation, mut decoder }) => {
                 if generation != current {
                     continue;
+                }
+                seek_seq += 1;
+                karaoke_pcm = match &decoder {
+                    TrackDecoder::Pcm(p) => Some((p.pcm(), p.rate())),
+                    _ => None,
+                };
+                if karaoke_pcm.is_some() {
+                    seekable = true;
+                } else {
+                    seekable = shared.as_ref().is_some_and(|s| s.opus || s.segments.is_some());
                 }
                 let at = status.playback_position(song_pos(&song_ms), position_start);
                 let _ = rodio::Source::try_seek(&mut decoder, at);
@@ -2176,6 +2201,7 @@ fn run(
                 let old = std::mem::replace(&mut player, Player::connect_new(&output.mixer));
                 fading.push(Fading { player: old, shared: shared.take(), norm: norm.clone(), out: fade_out.clone(), waiting: Some((Instant::now(), left)), outro });
                 current = 0;
+                karaoke_pcm = None;
                 prepared_seek = Prepared::default();
                 status.playing.store(false, Ordering::Relaxed);
                 status.set_position(0);
@@ -2219,6 +2245,7 @@ fn run(
                     fading.clear();
                 }
                 current = 0;
+                karaoke_pcm = None;
                 prepared_seek = Prepared::default();
                 // Also stops a seek still waiting on this download.
                 if let Some(old) = shared.take() {
@@ -2264,6 +2291,32 @@ fn run(
                 // device to take the seek, a new decoder (below) instead. Likewise for a
                 // podcast feed's file not all in memory: its seek reads at the new spot,
                 // which would wait on the download inside the device's callback.
+                if let Some((pcm, rate)) = karaoke_pcm.clone() {
+                    if output.pulled() && !output.casting() && player.try_seek(pos).is_ok() {
+                        log::debug!("audio: karaoke seek to {pos:?} in place");
+                        position_start = pos;
+                        status.set_position(pos.as_millis() as u64);
+                        wake();
+                        continue;
+                    }
+                    let mut decoder = TrackDecoder::Pcm(crate::stream::PcmSource::new(pcm, rate));
+                    let _ = rodio::Source::try_seek(&mut decoder, pos);
+                    let casting = output.casting();
+                    if !casting {
+                        output.flush();
+                    }
+                    song_ms = Arc::new(AtomicU64::new(0));
+                    position_start = pos;
+                    let song = tempo(decoder, pos, &song_ms);
+                    if casting {
+                        output.flush();
+                    }
+                    let heard = output.pulled();
+                    put_in(&mut player, &output.mixer, &mut fading, &mut fade_out, &norm, &status, song, heard);
+                    status.set_position(pos.as_millis() as u64);
+                    wake();
+                    continue;
+                }
                 let in_place = seekable && shared.as_ref().is_none_or(|s| !s.feed || s.is_complete());
                 if in_place && output.pulled() && !output.casting() && player.try_seek(pos).is_ok() {
                     log::debug!("audio: seek to {pos:?} in place");
@@ -2618,6 +2671,7 @@ fn run(
                 };
                 let _ = events.send(event);
                 current = 0;
+                karaoke_pcm = None;
                 shared = None;
                 status.playing.store(false, Ordering::Relaxed);
                 wake();

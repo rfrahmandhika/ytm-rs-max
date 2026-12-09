@@ -71,6 +71,9 @@ record-ffmpeg-missing = ffmpeg was not found in PATH
 record-nothing-playing = Nothing is playing to record
 record-unknown-duration = Song length is not known yet
 record-saved = Recording saved: { $file }
+record-saved-with-thumb = Recording & thumbnail saved: { $file }
+record-thumbnail-saved = Thumbnail saved: { $file }
+record-thumbnail-failed = Thumbnail export failed: { $error }
 record-canceled = Recording canceled
 record-failed = Recording failed: { $error }
 

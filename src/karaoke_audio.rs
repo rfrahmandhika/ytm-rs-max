@@ -8,7 +8,7 @@ use std::f32::consts::TAU;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use ort::session::Session;
@@ -22,6 +22,10 @@ pub const MODEL_FILE: &str = "UVR-MDX-NET-Inst_HQ_3.onnx";
 const MODEL_URL: &str = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/UVR-MDX-NET-Inst_HQ_3.onnx";
 pub const TARGET_RATE: u32 = 44_100;
 const HOP_LENGTH: usize = 1024;
+const CACHE_DIR: &str = "karaoke_cache";
+const CACHE_MAGIC: &[u8; 4] = b"KPC1";
+const MAX_CACHE_BYTES: u64 = 500 * 1024 * 1024;
+const MAX_CACHE_FILES: usize = 15;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum KaraokeModel {
@@ -75,9 +79,226 @@ impl Progress {
     }
 }
 
+/// Thread-safe progressive stereo 44.1 kHz PCM buffer for streaming MDX-Net playback.
+#[derive(Default)]
+pub struct StreamingPcm {
+    inner: Mutex<StreamingState>,
+    ready_cv: Condvar,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ReadStatus {
+    /// Filled `dst` with MDX-Net vocal-removed samples.
+    Processed,
+    /// `idx` has not been processed by MDX-Net yet (e.g., user seeked ahead or before `start_frame`).
+    Pending,
+    /// End of stream.
+    Eof,
+}
+
+#[derive(Default)]
+struct StreamingState {
+    start_frame: usize,
+    samples: Vec<f32>,
+    total_interleaved_len: usize,
+    finished: bool,
+    fallback: Option<Arc<Shared>>,
+}
+
+impl StreamingPcm {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set_fallback(&self, shared: Arc<Shared>) {
+        self.inner.lock().unwrap().fallback = Some(shared);
+    }
+
+    pub fn fallback(&self) -> Option<Arc<Shared>> {
+        self.inner.lock().unwrap().fallback.clone()
+    }
+
+    pub fn start_frame(&self) -> usize {
+        self.inner.lock().unwrap().start_frame
+    }
+
+    pub fn set_start_frame(&self, frame: usize) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.start_frame = frame;
+    }
+
+    pub fn set_total_frames(&self, frames: usize) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.total_interleaved_len = frames.saturating_mul(2);
+    }
+
+    pub fn push_interleaved(&self, chunk: &[f32]) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        guard.samples.extend_from_slice(chunk);
+        self.ready_cv.notify_all();
+    }
+
+    /// Prepend samples covering `[0 .. start_frame]` and reset `start_frame` to `0`
+    /// atomically so active readers keep their exact timeline positions.
+    pub fn take_samples(&self) -> Vec<f32> {
+        std::mem::take(&mut self.inner.lock().unwrap().samples)
+    }
+
+    pub fn clone_samples(&self) -> Vec<f32> {
+        self.inner.lock().unwrap().samples.clone()
+    }
+
+    pub fn prepend_interleaved(&self, prefix: &[f32]) {
+        if prefix.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap();
+        let mut merged = Vec::with_capacity(prefix.len() + guard.samples.len());
+        merged.extend_from_slice(prefix);
+        merged.extend_from_slice(&guard.samples);
+        guard.samples = merged;
+        guard.start_frame = 0;
+        self.ready_cv.notify_all();
+    }
+
+    pub fn finish(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.finished = true;
+        guard.total_interleaved_len = guard.start_frame.saturating_mul(2).saturating_add(guard.samples.len());
+        self.ready_cv.notify_all();
+    }
+
+    pub fn fail(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.finished = true;
+        self.ready_cv.notify_all();
+    }
+
+    pub fn ready_end_frames(&self) -> usize {
+        let guard = self.inner.lock().unwrap();
+        guard.start_frame.saturating_add(guard.samples.len() / 2)
+    }
+
+    pub fn total_frames(&self) -> usize {
+        let guard = self.inner.lock().unwrap();
+        let end_len = guard.start_frame.saturating_mul(2).saturating_add(guard.samples.len());
+        guard.total_interleaved_len.max(end_len) / 2
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.inner.lock().unwrap().finished
+    }
+
+    pub fn max_len(&self) -> usize {
+        let guard = self.inner.lock().unwrap();
+        let end_len = guard.start_frame.saturating_mul(2).saturating_add(guard.samples.len());
+        guard.total_interleaved_len.max(end_len)
+    }
+
+    pub fn remaining_from(&self, idx: usize) -> usize {
+        self.max_len().saturating_sub(idx)
+    }
+
+    /// Fill `dst` with up to `max_samples` contiguous interleaved samples starting at `idx`.
+    /// Returns `false` at end-of-stream with no more samples available.
+    pub fn read_block(&self, idx: usize, dst: &mut Vec<f32>, max_samples: usize) -> bool {
+        dst.clear();
+        let max_samples = max_samples.max(2);
+        let mut guard = self.inner.lock().unwrap();
+        let start_idx = guard.start_frame.saturating_mul(2);
+        if idx < start_idx {
+            let gap = (start_idx - idx).min(max_samples);
+            dst.resize(gap, 0.0);
+            return true;
+        }
+        let mut rel = idx - start_idx;
+        if rel >= guard.samples.len() && !guard.finished {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while rel >= guard.samples.len() && !guard.finished {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let (g, res) = self.ready_cv.wait_timeout(guard, deadline - now).unwrap();
+                guard = g;
+                let new_start = guard.start_frame.saturating_mul(2);
+                rel = idx.saturating_sub(new_start);
+                if res.timed_out() {
+                    break;
+                }
+            }
+        }
+        let new_start = guard.start_frame.saturating_mul(2);
+        let rel = idx.saturating_sub(new_start);
+        if rel < guard.samples.len() {
+            let avail = (guard.samples.len() - rel).min(max_samples);
+            dst.extend_from_slice(&guard.samples[rel..rel + avail]);
+            true
+        } else if guard.finished {
+            false
+        } else if idx < guard.total_interleaved_len || guard.total_interleaved_len == 0 {
+            dst.resize(256.min(max_samples), 0.0);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Non-blocking live playback read: returns `Processed` if MDX-Net has already separated
+    /// audio at `idx`, `Pending` if `idx` is ahead of (or before) what MDX-Net has processed
+    /// so playback can seamlessly fall back to the original track, or `Eof` at end of song.
+    pub fn read_block_live(&self, idx: usize, dst: &mut Vec<f32>, max_samples: usize) -> ReadStatus {
+        dst.clear();
+        let max_samples = max_samples.max(2);
+        let guard = self.inner.lock().unwrap();
+        let start_idx = guard.start_frame.saturating_mul(2);
+        if idx < start_idx {
+            return if guard.finished && guard.fallback.is_none() {
+                ReadStatus::Eof
+            } else {
+                ReadStatus::Pending
+            };
+        }
+        let rel = idx - start_idx;
+        if rel < guard.samples.len() {
+            let avail = (guard.samples.len() - rel).min(max_samples);
+            dst.extend_from_slice(&guard.samples[rel..rel + avail]);
+            ReadStatus::Processed
+        } else if guard.finished {
+            ReadStatus::Eof
+        } else if idx < guard.total_interleaved_len || guard.total_interleaved_len == 0 {
+            ReadStatus::Pending
+        } else {
+            ReadStatus::Eof
+        }
+    }
+}
+
+pub fn session_cached() -> bool {
+    SESSION_CACHE
+        .get()
+        .is_some_and(|m| m.lock().unwrap().is_some())
+}
+
 type CachedSession = (PathBuf, Arc<Mutex<Session>>, ModelParams);
 
 static SESSION_CACHE: OnceLock<Mutex<Option<CachedSession>>> = OnceLock::new();
+static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+
+fn ort_env() -> Result<ort::environment::Environment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env.clone());
+    }
+    let env = ort::init()
+        .with_name("ytm-rs")
+        .build()
+        .map_err(|e| anyhow::anyhow!("ort init: {e}"))?;
+    let _ = ORT_ENV.set(env.clone());
+    Ok(ORT_ENV.get().cloned().unwrap_or(env))
+}
 
 #[derive(Clone, Copy, Debug)]
 struct ModelParams {
@@ -167,15 +388,22 @@ fn load_session(path: &Path) -> Result<(Arc<Mutex<Session>>, ModelParams)> {
         return Ok((sess.clone(), *params));
     }
 
-    let env = ort::init()
-        .with_name("ytm-rs")
-        .build()
-        .map_err(|e| anyhow::anyhow!("ort init: {e}"))?;
+    let env = ort_env()?;
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(2, 8));
-    let session = Session::builder(&env)
+    let mut builder = Session::builder(&env)
         .map_err(|e| anyhow::anyhow!("ort session builder: {e}"))?
         .with_intra_threads(threads)
-        .map_err(|e| anyhow::anyhow!("ort threads: {e}"))?
+        .map_err(|e| anyhow::anyhow!("ort threads: {e}"))?;
+    #[cfg(windows)]
+    {
+        builder = builder
+            .with_execution_providers([
+                ort::ep::DirectML::default().build(),
+                ort::ep::CPU::default().build(),
+            ])
+            .map_err(|e| anyhow::anyhow!("ort execution providers: {e}"))?;
+    }
+    let session = builder
         .commit_from_file(path)
         .map_err(|e| anyhow::anyhow!("load onnx model: {e}"))?;
 
@@ -201,15 +429,44 @@ fn load_session(path: &Path) -> Result<(Arc<Mutex<Session>>, ModelParams)> {
     Ok((sess, params))
 }
 
-/// Separate vocals from `shared` using the local MDX-Net ONNX model, returning interleaved
-/// 44.1 kHz stereo `f32` instrumental samples.
+/// Separate vocals from `shared` starting at `start_pos` using the local MDX-Net ONNX model,
+/// streaming finalized 44.1 kHz stereo `f32` instrumental samples into `pcm` chunk by chunk.
+#[allow(clippy::too_many_arguments)]
 pub fn separate_vocals(
     http: &reqwest::Client,
     data_dir: &Path,
+    track_id: &str,
     shared: &Arc<Shared>,
+    start_pos: std::time::Duration,
     cancel: &AtomicBool,
     progress: &Progress,
-) -> Result<Arc<Vec<f32>>> {
+    pcm: &StreamingPcm,
+) -> Result<()> {
+    let res = separate_vocals_inner(http, data_dir, track_id, shared, start_pos, cancel, progress, pcm);
+    if res.is_err() {
+        pcm.fail();
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn separate_vocals_inner(
+    http: &reqwest::Client,
+    data_dir: &Path,
+    track_id: &str,
+    shared: &Arc<Shared>,
+    start_pos: std::time::Duration,
+    cancel: &AtomicBool,
+    progress: &Progress,
+    pcm: &StreamingPcm,
+) -> Result<()> {
+    pcm.set_fallback(shared.clone());
+    if load_cached_pcm(data_dir, track_id, pcm) {
+        log::info!("karaoke: loaded cached instrumental for {track_id}");
+        progress.set(Stage::Separating, 100);
+        return Ok(());
+    }
+
     let model = ensure_model(http, data_dir, cancel, progress)?;
     if cancel.load(Ordering::Relaxed) {
         bail!("canceled");
@@ -222,68 +479,308 @@ pub fn separate_vocals(
     }
 
     progress.set(Stage::Separating, 0);
-    let (left, right) = decode_to_stereo_44100(shared, cancel)?;
-    if left.is_empty() {
-        bail!("empty audio");
+    let (decoder, start_frame) = StreamingDecoder::open(shared, start_pos, None)?;
+    pcm.set_start_frame(start_frame);
+    if decoder.est_total_frames > 0 {
+        pcm.set_total_frames(decoder.est_total_frames);
     }
+    let est_total = decoder.est_total_frames;
 
-    let (inst_l, inst_r) = run_mdx_net(&session, params, &left, &right, cancel, progress)?;
+    run_mdx_net(&session, params, decoder, start_frame, est_total, cancel, Some(progress), pcm)?;
 
-    let mut interleaved = Vec::with_capacity(inst_l.len() * 2);
-    for (l, r) in inst_l.into_iter().zip(inst_r) {
-        interleaved.push(l.clamp(-1.0, 1.0));
-        interleaved.push(r.clamp(-1.0, 1.0));
+    // If playback started mid-track, backfill [0 .. start_frame] in the background so seeking
+    // backwards and the cached track cover the full song seamlessly.
+    if start_frame > 0
+        && !cancel.load(Ordering::Relaxed)
+        && let Ok((prefix_dec, _)) = StreamingDecoder::open(shared, std::time::Duration::ZERO, Some(start_frame))
+    {
+        let prefix_pcm = StreamingPcm::new();
+        if run_mdx_net(&session, params, prefix_dec, 0, est_total, cancel, None, &prefix_pcm).is_ok() {
+            let prefix = prefix_pcm.take_samples();
+            pcm.prepend_interleaved(&prefix);
+        }
+    }
+    pcm.finish();
+    if !cancel.load(Ordering::Relaxed) && pcm.start_frame() == 0 {
+        save_cached_pcm(data_dir, track_id, pcm);
     }
     progress.set(Stage::Separating, 100);
-    Ok(Arc::new(interleaved))
+    Ok(())
 }
 
-/// Decode `shared` completely into 44.1 kHz planar stereo `[0..N]`.
-fn decode_to_stereo_44100(shared: &Arc<Shared>, cancel: &AtomicBool) -> Result<(Vec<f32>, Vec<f32>)> {
-    let dec = stream::decoder(shared.clone(), false)?;
-    let channels = dec.channels().get() as usize;
-    let src_rate = dec.sample_rate().get();
-
-    let mut left = Vec::new();
-    let mut right = Vec::new();
-    let mut buf = Vec::with_capacity(channels);
-
-    for sample in dec {
-        if cancel.load(Ordering::Relaxed) && left.len().is_multiple_of(8192) {
-            bail!("canceled");
-        }
-        buf.push(sample);
-        if buf.len() == channels {
-            let l = buf[0];
-            let r = if channels >= 2 { buf[1] } else { buf[0] };
-            left.push(l);
-            right.push(r);
-            buf.clear();
-        }
-    }
-
-    if src_rate == TARGET_RATE {
-        return Ok((left, right));
-    }
-    Ok((resample_linear(&left, src_rate, TARGET_RATE), resample_linear(&right, src_rate, TARGET_RATE)))
+fn cache_path(data_dir: &Path, track_id: &str) -> PathBuf {
+    let safe: String = track_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    data_dir.join(CACHE_DIR).join(format!("{safe}.kpc"))
 }
 
-fn resample_linear(input: &[f32], from_rate: u32, to_rate: u32) -> Vec<f32> {
-    if input.is_empty() || from_rate == to_rate {
-        return input.to_vec();
+fn load_cached_pcm(data_dir: &Path, track_id: &str, pcm: &StreamingPcm) -> bool {
+    use std::io::Read;
+    if track_id.is_empty() {
+        return false;
     }
-    let ratio = f64::from(from_rate) / f64::from(to_rate);
-    let out_len = ((input.len() as f64) / ratio).round() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = i as f64 * ratio;
-        let idx = pos.floor() as usize;
-        let frac = (pos - idx as f64) as f32;
-        let a = input.get(idx).copied().unwrap_or(0.0);
-        let b = input.get(idx + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
+    let path = cache_path(data_dir, track_id);
+    let Ok(mut file) = std::fs::File::open(&path) else { return false };
+    let mut header = [0u8; 16];
+    if file.read_exact(&mut header).is_err() {
+        return false;
     }
-    out
+    if &header[0..4] != CACHE_MAGIC {
+        return false;
+    }
+    let rate = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    let channels = u32::from_le_bytes(header[8..12].try_into().unwrap());
+    let sample_count = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+    if rate != TARGET_RATE || channels != 2 || sample_count == 0 || !sample_count.is_multiple_of(2) {
+        return false;
+    }
+    let mut raw = vec![0u8; sample_count * 2];
+    if file.read_exact(&mut raw).is_err() {
+        return false;
+    }
+    let samples: Vec<f32> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| f32::from(i16::from_le_bytes(c)) / 32767.0)
+        .collect();
+    pcm.set_start_frame(0);
+    pcm.set_total_frames(samples.len() / 2);
+    pcm.push_interleaved(&samples);
+    pcm.finish();
+    true
+}
+
+fn save_cached_pcm(data_dir: &Path, track_id: &str, pcm: &StreamingPcm) {
+    if track_id.is_empty() {
+        return;
+    }
+    let samples = pcm.clone_samples();
+    if samples.is_empty() || !samples.len().is_multiple_of(2) {
+        return;
+    }
+    let path = cache_path(data_dir, track_id);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let tmp = path.with_extension("kpc.part");
+    let res = (|| -> std::io::Result<()> {
+        let mut writer = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        writer.write_all(CACHE_MAGIC)?;
+        writer.write_all(&TARGET_RATE.to_le_bytes())?;
+        writer.write_all(&2u32.to_le_bytes())?;
+        writer.write_all(&(samples.len() as u32).to_le_bytes())?;
+        for &s in &samples {
+            let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            writer.write_all(&q.to_le_bytes())?;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        prune_cache(dir, &path);
+    }
+}
+
+fn prune_cache(dir: &Path, keep: &Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().is_none_or(|ext| ext != "kpc") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((p, meta.len(), mtime))
+        })
+        .collect();
+    entries.sort_by_key(|(_, _, t)| *t);
+    let mut total_bytes: u64 = entries.iter().map(|(_, sz, _)| *sz).sum();
+    let mut count = entries.len();
+    for (p, sz, _) in entries {
+        if total_bytes <= MAX_CACHE_BYTES && count <= MAX_CACHE_FILES {
+            break;
+        }
+        if p == keep {
+            continue;
+        }
+        if std::fs::remove_file(&p).is_ok() {
+            total_bytes = total_bytes.saturating_sub(sz);
+            count = count.saturating_sub(1);
+        }
+    }
+}
+
+/// Incremental planar 44.1 kHz stereo decoder that pulls and resamples continuously per chunk.
+struct StreamingDecoder {
+    dec: Option<stream::TrackDecoder>,
+    channels: usize,
+    src_rate: u32,
+    est_total_frames: usize,
+    max_frames: Option<usize>,
+    raw_l: Vec<f32>,
+    raw_r: Vec<f32>,
+    raw_pos: f64,
+    buf_l: Vec<f32>,
+    buf_r: Vec<f32>,
+    eof: bool,
+}
+
+impl StreamingDecoder {
+    fn open(shared: &Arc<Shared>, start_pos: std::time::Duration, max_frames: Option<usize>) -> Result<(Self, usize)> {
+        let mut dec = stream::decoder(shared.clone(), !start_pos.is_zero())?;
+        let channels = dec.channels().get() as usize;
+        let src_rate = dec.sample_rate().get();
+        let est_total_frames = dec
+            .total_duration()
+            .map(|d| (d.as_secs_f64() * f64::from(TARGET_RATE)).round() as usize)
+            .unwrap_or(0);
+        let mut actual_start_frame = 0usize;
+        if !start_pos.is_zero() && rodio::Source::try_seek(&mut dec, start_pos).is_ok() {
+            actual_start_frame = (start_pos.as_secs_f64() * f64::from(TARGET_RATE)).round() as usize;
+        }
+        Ok((
+            Self {
+                dec: Some(dec),
+                channels: channels.max(1),
+                src_rate: src_rate.max(1),
+                est_total_frames,
+                max_frames,
+                raw_l: Vec::new(),
+                raw_r: Vec::new(),
+                raw_pos: 0.0,
+                buf_l: Vec::new(),
+                buf_r: Vec::new(),
+                eof: false,
+            },
+            actual_start_frame,
+        ))
+    }
+
+    #[cfg(test)]
+    fn from_vecs(left: Vec<f32>, right: Vec<f32>) -> Self {
+        let len = left.len().min(right.len());
+        Self {
+            dec: None,
+            channels: 2,
+            src_rate: TARGET_RATE,
+            est_total_frames: len,
+            max_frames: None,
+            raw_l: Vec::new(),
+            raw_r: Vec::new(),
+            raw_pos: 0.0,
+            buf_l: left,
+            buf_r: right,
+            eof: true,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.buf_l.len().min(self.buf_r.len())
+    }
+
+    fn push_resampled(&mut self, batch_l: &[f32], batch_r: &[f32]) {
+        if self.src_rate == TARGET_RATE {
+            self.buf_l.extend_from_slice(batch_l);
+            self.buf_r.extend_from_slice(batch_r);
+            return;
+        }
+        self.raw_l.extend_from_slice(batch_l);
+        self.raw_r.extend_from_slice(batch_r);
+        let step = f64::from(self.src_rate) / f64::from(TARGET_RATE);
+        while self.raw_pos + 1.0 < self.raw_l.len() as f64 {
+            let idx = self.raw_pos.floor() as usize;
+            let frac = (self.raw_pos - idx as f64) as f32;
+            let al = self.raw_l[idx];
+            let bl = self.raw_l[idx + 1];
+            let ar = self.raw_r[idx];
+            let br = self.raw_r[idx + 1];
+            self.buf_l.push(al + (bl - al) * frac);
+            self.buf_r.push(ar + (br - ar) * frac);
+            self.raw_pos += step;
+        }
+        let drop = (self.raw_pos.floor() as usize).min(self.raw_l.len());
+        if drop > 0 {
+            self.raw_l.drain(..drop);
+            self.raw_r.drain(..drop);
+            self.raw_pos -= drop as f64;
+        }
+        if self.eof && !self.raw_l.is_empty() && self.raw_pos < self.raw_l.len() as f64 {
+            self.buf_l.push(*self.raw_l.last().unwrap());
+            self.buf_r.push(*self.raw_r.last().unwrap());
+            self.raw_l.clear();
+            self.raw_r.clear();
+        }
+    }
+
+    fn fill_to(&mut self, needed_len: usize, cancel: &AtomicBool) -> Result<()> {
+        const BATCH_FRAMES: usize = 4096;
+        let needed_len = self.max_frames.map_or(needed_len, |m| needed_len.min(m));
+        if self.dec.is_none() {
+            self.eof = true;
+            return Ok(());
+        }
+        let mut batch_l = Vec::with_capacity(BATCH_FRAMES);
+        let mut batch_r = Vec::with_capacity(BATCH_FRAMES);
+        let mut frame = Vec::with_capacity(self.channels);
+
+        while !self.eof && self.buf_l.len().min(self.buf_r.len()) < needed_len {
+            if cancel.load(Ordering::Relaxed) {
+                bail!("canceled");
+            }
+            batch_l.clear();
+            batch_r.clear();
+            frame.clear();
+            {
+                let dec = self.dec.as_mut().unwrap();
+                for _ in 0..(BATCH_FRAMES * self.channels) {
+                    match dec.next() {
+                        Some(sample) => {
+                            frame.push(sample);
+                            if frame.len() == self.channels {
+                                let l = frame[0];
+                                let r = if self.channels >= 2 { frame[1] } else { frame[0] };
+                                batch_l.push(l);
+                                batch_r.push(r);
+                                frame.clear();
+                            }
+                        }
+                        None => {
+                            self.eof = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if batch_l.is_empty() && !self.eof {
+                break;
+            }
+            self.push_resampled(&batch_l, &batch_r);
+            if let Some(cap) = self.max_frames
+                && self.len() >= cap
+            {
+                self.buf_l.truncate(cap);
+                self.buf_r.truncate(cap);
+                self.eof = true;
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn hann_window(n_fft: usize) -> Vec<f32> {
@@ -292,21 +789,24 @@ fn hann_window(n_fft: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Run chunked STFT -> MDX-Net ONNX -> overlap-add iSTFT on planar stereo audio.
+/// Run chunked STFT -> MDX-Net ONNX -> overlap-add iSTFT on an incremental stereo decoder,
+/// committing finalized samples to `pcm` after each chunk.
+#[allow(clippy::too_many_arguments)]
 fn run_mdx_net(
     session: &Arc<Mutex<Session>>,
     params: ModelParams,
-    left: &[f32],
-    right: &[f32],
+    mut decoder: StreamingDecoder,
+    start_frame: usize,
+    est_total_frames: usize,
     cancel: &AtomicBool,
-    progress: &Progress,
-) -> Result<(Vec<f32>, Vec<f32>)> {
+    progress: Option<&Progress>,
+    pcm: &StreamingPcm,
+) -> Result<()> {
     let n_fft = params.n_fft;
     let dim_f = params.dim_f;
     let dim_t = params.dim_t;
     let hop = HOP_LENGTH;
     let chunk_size = hop * (dim_t - 1);
-    let total_len = left.len().min(right.len());
 
     let window = hann_window(n_fft);
     let mut planner = RealFftPlanner::<f32>::new();
@@ -323,33 +823,50 @@ fn run_mdx_net(
     // Trim/pad to chunks of `chunk_size` with half-chunk overlap? Standard UVR uses
     // `chunk_size` steps with `trim = n_fft / 2` padding on each chunk.
     let pad = n_fft / 2;
-    let mut out_l = vec![0.0f32; total_len];
-    let mut out_r = vec![0.0f32; total_len];
-    let mut norm = vec![0.0f32; total_len];
+    let mut out_l = Vec::new();
+    let mut out_r = Vec::new();
+    let mut norm = Vec::new();
+    let mut chunk_l = vec![0.0f32; chunk_size];
+    let mut chunk_r = vec![0.0f32; chunk_size];
+    let mut chunk_w = vec![0.0f32; chunk_size];
 
     // Overlap-add step: advance by chunk_size / 2 (50% overlap) for artifact-free seams.
     let step = (chunk_size / 2).max(hop);
     let mut pos = 0usize;
+    let mut committed = 0usize;
     let plane_stride = dim_f * dim_t;
     let mut tensor_buf = vec![0.0f32; 4 * plane_stride];
 
-    while pos < total_len {
+    loop {
         if cancel.load(Ordering::Relaxed) {
             bail!("canceled");
         }
-        let end = (pos + chunk_size).min(total_len);
+        decoder.fill_to(pos + chunk_size + pad, cancel)?;
+        let avail = decoder.len();
+        if pos == 0 && avail == 0 {
+            bail!("empty audio");
+        }
+        if pos >= avail {
+            break;
+        }
+        let end = (pos + chunk_size).min(avail);
         let seg_len = end - pos;
+        if out_l.len() < end {
+            out_l.resize(end, 0.0);
+            out_r.resize(end, 0.0);
+            norm.resize(end, 0.0);
+        }
 
         tensor_buf.fill(0.0);
 
         // Compute STFT for Left (channels 0, 1) and Right (channels 2, 3).
-        for (ch, src) in [(0usize, left), (1usize, right)] {
+        for (ch, src) in [(0usize, decoder.buf_l.as_slice()), (1usize, decoder.buf_r.as_slice())] {
             for t in 0..dim_t {
                 let center = pos as isize + (t * hop) as isize;
                 let frame_start = center - pad as isize;
                 for (i, dst) in fft_in.iter_mut().enumerate() {
                     let s_idx = frame_start + i as isize;
-                    let sample = if s_idx >= 0 && (s_idx as usize) < total_len {
+                    let sample = if s_idx >= 0 && (s_idx as usize) < avail {
                         src[s_idx as usize]
                     } else {
                         0.0
@@ -385,10 +902,9 @@ fn run_mdx_net(
         tensor_buf = vec![0.0f32; 4 * plane_stride];
 
         // Inverse STFT + overlap-add for Left and Right instrumental stems.
-        // Crossfade weight along the chunk (raised cosine) so 50%-overlapped chunks blend seamlessly.
-        let mut chunk_l = vec![0.0f32; chunk_size];
-        let mut chunk_r = vec![0.0f32; chunk_size];
-        let mut chunk_w = vec![0.0f32; chunk_size];
+        chunk_l.fill(0.0);
+        chunk_r.fill(0.0);
+        chunk_w.fill(0.0);
         let inv_scale = 1.0 / n_fft as f32;
 
         for (ch, dst_chunk) in [(0usize, &mut chunk_l), (1usize, &mut chunk_r)] {
@@ -421,10 +937,11 @@ fn run_mdx_net(
             }
         }
 
+        let is_last = decoder.eof && end == avail;
         for i in 0..seg_len {
             let w_cola = chunk_w[i].max(1e-8);
             // Triangular fade at chunk edges when overlapping.
-            let blend = if pos + step < total_len && pos > 0 {
+            let blend = if !(decoder.eof && pos + step >= avail) && pos > 0 {
                 let half = (chunk_size / 2).max(1) as f32;
                 if i < chunk_size / 2 {
                     i as f32 / half
@@ -440,22 +957,40 @@ fn run_mdx_net(
             norm[pos + i] += blend;
         }
 
-        let pct = ((end as u64 * 100) / total_len.max(1) as u64).min(99) as u8;
-        progress.set(Stage::Separating, pct);
+        // Commit finalized samples up to `safe_end` (unaffected by future overlapping chunks).
+        let safe_end = if is_last {
+            end
+        } else {
+            (pos + step).min(end)
+        };
+        if safe_end > committed {
+            let mut chunk_interleaved = Vec::with_capacity((safe_end - committed) * 2);
+            for i in committed..safe_end {
+                let d = norm[i].max(1e-8);
+                chunk_interleaved.push((out_l[i] / d).clamp(-1.0, 1.0));
+                chunk_interleaved.push((out_r[i] / d).clamp(-1.0, 1.0));
+            }
+            pcm.push_interleaved(&chunk_interleaved);
+            committed = safe_end;
+        }
 
-        if end == total_len {
+        if let Some(progress) = progress {
+            let remaining = est_total_frames.saturating_sub(start_frame);
+            let pct = if remaining > 0 {
+                ((safe_end as u64 * 100) / remaining as u64).min(99) as u8
+            } else {
+                50
+            };
+            progress.set(Stage::Separating, pct);
+        }
+
+        if is_last {
             break;
         }
         pos += step;
     }
 
-    for i in 0..total_len {
-        let d = norm[i].max(1e-8);
-        out_l[i] /= d;
-        out_r[i] /= d;
-    }
-
-    Ok((out_l, out_r))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -463,11 +998,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resample_preserves_length_and_endpoints() {
-        let src: Vec<f32> = (0..480).map(|i| (i as f32 / 480.0).sin()).collect();
-        let res = resample_linear(&src, 48_000, 44_100);
-        assert_eq!(res.len(), 441);
-        assert!((res[0] - src[0]).abs() < 1e-4);
+    fn streaming_resampler_is_continuous_across_batches() {
+        let src: Vec<f32> = (0..48_000).map(|i| (TAU * 440.0 * i as f32 / 48_000.0).sin() * 0.5).collect();
+        let mut dec = StreamingDecoder {
+            dec: None,
+            channels: 2,
+            src_rate: 48_000,
+            est_total_frames: 44_100,
+            max_frames: None,
+            raw_l: Vec::new(),
+            raw_r: Vec::new(),
+            raw_pos: 0.0,
+            buf_l: Vec::new(),
+            buf_r: Vec::new(),
+            eof: false,
+        };
+        let chunks: Vec<&[f32]> = src.chunks(4096).collect();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            if idx + 1 == chunks.len() {
+                dec.eof = true;
+            }
+            dec.push_resampled(chunk, chunk);
+        }
+        assert!((dec.len() as isize - 44_100).abs() <= 2);
+        let max_delta = dec.buf_l.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        let ideal_delta = 0.5 * (TAU * 440.0 / 44_100.0);
+        assert!(max_delta <= ideal_delta * 1.02, "max_delta={max_delta} exceeded ideal={ideal_delta}");
+    }
+
+    #[test]
+    fn streaming_pcm_prepend_preserves_timeline() {
+        let pcm = StreamingPcm::new();
+        pcm.set_start_frame(2);
+        pcm.push_interleaved(&[10.0, 11.0, 20.0, 21.0]);
+        let mut block = Vec::new();
+        assert!(pcm.read_block(4, &mut block, 4));
+        assert_eq!(block, [10.0, 11.0, 20.0, 21.0]);
+
+        pcm.prepend_interleaved(&[1.0, 2.0, 3.0, 4.0]);
+        pcm.finish();
+        assert_eq!(pcm.start_frame(), 0);
+        assert!(pcm.read_block(4, &mut block, 4));
+        assert_eq!(block, [10.0, 11.0, 20.0, 21.0]);
+        assert!(pcm.read_block(0, &mut block, 8));
+        assert_eq!(block, [1.0, 2.0, 3.0, 4.0, 10.0, 11.0, 20.0, 21.0]);
+    }
+
+    #[test]
+    fn disk_cache_round_trip() {
+        let dir = std::env::temp_dir().join(format!("ytm-rs-kcache-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pcm_out = StreamingPcm::new();
+        pcm_out.set_start_frame(0);
+        pcm_out.set_total_frames(4);
+        pcm_out.push_interleaved(&[0.5, -0.5, 0.25, -0.25, 0.0, 0.75, -0.75, 0.1]);
+        pcm_out.finish();
+        save_cached_pcm(&dir, "test_track_1", &pcm_out);
+
+        let pcm_in = StreamingPcm::new();
+        assert!(load_cached_pcm(&dir, "test_track_1", &pcm_in));
+        assert!(pcm_in.is_finished());
+        let mut got = Vec::new();
+        assert!(pcm_in.read_block(0, &mut got, 16));
+        assert_eq!(got.len(), 8);
+        assert!((got[0] - 0.5).abs() < 1e-3);
+        assert!((got[1] + 0.5).abs() < 1e-3);
+        assert!((got[7] - 0.1).abs() < 1e-3);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -478,13 +1075,15 @@ mod tests {
         }
         let (sess, params) = load_session(path).expect("load cached HQ3 onnx model");
         assert!(params.dim_f > 0 && params.dim_t > 0);
-        // 1 second of 440 Hz stereo sine wave -> should separate cleanly without panicking.
         let left: Vec<f32> = (0..44_100).map(|i| (TAU * 440.0 * i as f32 / 44_100.0).sin() * 0.2).collect();
         let right = left.clone();
         let cancel = AtomicBool::new(false);
         let progress = Progress::default();
-        let (out_l, out_r) = run_mdx_net(&sess, params, &left, &right, &cancel, &progress).expect("run mdx-net");
-        assert_eq!(out_l.len(), left.len());
-        assert_eq!(out_r.len(), right.len());
+        let pcm = StreamingPcm::new();
+        let expected_len = left.len();
+        let decoder = StreamingDecoder::from_vecs(left, right);
+        run_mdx_net(&sess, params, decoder, 0, expected_len, &cancel, Some(&progress), &pcm).expect("run mdx-net");
+        pcm.finish();
+        assert_eq!(pcm.ready_end_frames(), expected_len);
     }
 }

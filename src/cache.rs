@@ -17,6 +17,8 @@ const DIRS: &[&str] = &[
     "updates",
     // Error reports from versions up to 0.2.11.
     "rustypipe_reports",
+    // Cached MDX-Net karaoke instrumental tracks.
+    "karaoke_cache",
 ];
 
 /// The folder of downloaded updates, left alone while one downloads or waits to install.

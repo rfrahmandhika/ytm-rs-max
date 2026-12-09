@@ -2957,6 +2957,43 @@ fn settings_lyrics(app: &mut App, ui: &mut Ui) {
         if wm_changed {
             crate::recorder::set_watermark(wm);
         }
+        divider(ui);
+        let mut tc = crate::recorder::thumbnail_config();
+        let mut tc_changed = false;
+        setting_row(ui, tr!("settings-record-auto-thumbnail"), Some(tr!("settings-record-auto-thumbnail-desc")), |ui| {
+            if toggle(ui, &mut tc.auto_export, tr!("settings-record-auto-thumbnail")).changed() {
+                tc_changed = true;
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-record-thumb-tag"), Some(tr!("settings-record-thumb-tag-desc")), |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut tc.tag)
+                        .desired_width(180.0)
+                        .hint_text("KARAOKE VERSION"),
+                )
+                .changed()
+            {
+                tc_changed = true;
+            }
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-record-thumb-watermark"), Some(tr!("settings-record-thumb-watermark-desc")), |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut tc.watermark)
+                        .desired_width(180.0)
+                        .hint_text("@PERMUSIKIN"),
+                )
+                .changed()
+            {
+                tc_changed = true;
+            }
+        });
+        if tc_changed {
+            crate::recorder::set_thumbnail_config(tc);
+        }
     });
     settings_section(ui, tr!("settings-lyrics-timing"), None, None, |ui| {
         // Offsets: seconds taken off the lyrics clock, as the extension's dock sets them.
@@ -4314,6 +4351,11 @@ pub(super) fn play_on_menu(app: &mut App, opened: bool, popup: egui::Popup, widt
         });
     });
     if let Some((to, name)) = pick {
+        let mic_out = match &to {
+            Destination::Local(id) => id.clone(),
+            Destination::Remote { .. } => None,
+        };
+        crate::karaoke_mic::set_output_device(mic_out);
         app.audio.send(crate::audio::AudioCmd::SetDestination(to.clone()));
         app.destination = to;
         app.destination_name = name;

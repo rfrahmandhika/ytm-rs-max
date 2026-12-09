@@ -30,6 +30,7 @@ mod jam;
 mod innertube;
 mod jsc;
 mod karaoke_audio;
+mod karaoke_mic;
 mod lastfm;
 mod scrobble_store;
 #[cfg(test)]
@@ -144,7 +145,7 @@ fn main() -> eframe::Result {
     let background = std::env::var_os("YTM_BACKGROUND").is_some();
     ui::init_titlebar(&data_dir());
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("YT Music")
+        .with_title("ytm max")
         .with_app_id("ytm-rs")
         .with_inner_size(DEFAULT_SIZE)
         .with_min_inner_size(MIN_SIZE)
@@ -198,7 +199,7 @@ fn main() -> eframe::Result {
     // `swap_buffers` an hour in) isn't one at start-up and shouldn't switch renderers.
     let started = std::cell::Cell::new(false);
     let run = eframe::run_native(
-        "ytm-rs",
+        "ytm max",
         options,
         Box::new(|cc| {
             started.set(true);

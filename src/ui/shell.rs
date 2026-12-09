@@ -1688,6 +1688,530 @@ fn tempo_button(app: &mut App, ui: &mut Ui, r: Rect, size: f32, rest: f32, accen
     });
 }
 
+/// Dedicated Karaoke Studio button in the player bar: opens a rich popup with
+/// vocal removal mode, live microphone toggle + device picker + VU meter, and
+/// real-time vocal effects (presets + echo, delay, reverb, warmth, noise gate).
+fn karaoke_button(app: &mut App, ui: &mut Ui, r: Rect, size: f32, rest: f32, accent: Color32, dot_floor: f32) {
+    use crate::karaoke_audio::KaraokeModel;
+    use crate::karaoke_mic::{self, MicEffectPreset};
+
+    let mic_on = karaoke_mic::is_enabled();
+    let active = app.karaoke_model != KaraokeModel::Off || mic_on;
+    let name = crate::tr!("player-karaoke-studio");
+    let resp = named(ui.interact(r, ui.scope_id().with("karaoke-studio"), Sense::click()), name)
+        .on_hover_text(name)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        app.mic_devices = karaoke_mic::list_input_devices();
+        let card = match &app.destination {
+            crate::destination::Destination::Local(id) => id.as_deref(),
+            crate::destination::Destination::Remote { .. } => None,
+        };
+        app.output_devices = crate::audio::output_devices(card);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(egui::Id::unique("karaoke-mic-picker-open"), false);
+            d.insert_temp(egui::Id::unique("karaoke-out-picker-open"), false);
+        });
+    }
+    let h = theme::anim_bool(ui.ctx(), resp.id.with("h"), resp.hovered(), 0.15);
+    if h > 0.0 {
+        ui.painter().rect_filled(r, r.height() / 2.0, theme::glass(0.10 * h));
+    }
+    widgets::focus_ring(ui, &resp, r, r.height() / 2.0);
+    let color = theme::with_alpha(if active { theme::text() } else { theme::lerp_color(theme::text_dim(), theme::text(), h) }, rest);
+    icon_at(ui, r.center(), icon::HEADPHONES, size, color);
+    if active {
+        ui.painter().circle_filled(pos2(r.center().x, (r.bottom() + 3.0).min(dot_floor)), 2.0, accent);
+    }
+
+    let popup = widgets::menu_popup(&resp).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
+    popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let screen = ui.ctx().content_rect();
+        let width = (screen.width() - 28.0).clamp(240.0, 304.0);
+        let max_scroll_h = (screen.height() - app.bar_height() - 88.0).clamp(140.0, 580.0);
+        widgets::menu_body(ui, width);
+        let pad = 10.0;
+        ui.add_space(6.0);
+
+        // Pinned header + live status pill (always visible even on small windows)
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(name).font(theme::bold(14.5)).color(theme::text()));
+            if mic_on {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_space(pad);
+                    let (badge, _) = ui.allocate_exact_size(vec2(62.0, 18.0), Sense::hover());
+                    ui.painter().rect_filled(badge, 9.0, theme::with_alpha(accent, 0.22));
+                    ui.painter().rect_stroke(badge, 9.0, egui::Stroke::new(1.0, theme::with_alpha(accent, 0.7)), egui::StrokeKind::Inside);
+                    ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, "LIVE MIC", theme::bold(10.0), accent);
+                });
+            }
+        });
+        ui.add_space(6.0);
+
+        egui::ScrollArea::vertical()
+            .id_salt("karaoke-studio-scroll")
+            .max_height(max_scroll_h)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_width(width);
+
+        // 1) Vocal removal selector
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(crate::tr!("player-karaoke-vocal-removal")).font(theme::semibold(12.5)).color(theme::text_dim()));
+        });
+        ui.add_space(4.0);
+        let mut pick_model: Option<KaraokeModel> = None;
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            let gap = 6.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let each = (ui.available_width() - pad - gap * 2.0) / 3.0;
+            for (model, label) in [
+                (KaraokeModel::Off, crate::tr!("player-karaoke-off")),
+                (KaraokeModel::Dsp, crate::tr!("player-karaoke-dsp")),
+                (KaraokeModel::MdxNet, crate::tr!("player-karaoke-mdx")),
+            ] {
+                if widgets::chip_at_least(ui, label, app.karaoke_model == model, each).clicked() {
+                    pick_model = Some(model);
+                }
+            }
+        });
+        if let Some(m) = pick_model {
+            app.set_karaoke_model(m);
+        }
+        if let Some(msg) = app.karaoke_progress_text() {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.label(egui::RichText::new(msg).font(theme::regular(11.5)).color(accent));
+            });
+        }
+
+        ui.add_space(4.0);
+        widgets::menu_divider(ui);
+        ui.add_space(4.0);
+
+        // 2) Live microphone toggle + VU level meter
+        let mut mic_enabled = karaoke_mic::is_enabled();
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(crate::tr!("player-karaoke-mic")).font(theme::semibold(13.5)).color(theme::text()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(pad);
+                if super::pages::toggle(ui, &mut mic_enabled, crate::tr!("player-karaoke-mic")).changed() {
+                    karaoke_mic::set_enabled(mic_enabled);
+                }
+            });
+        });
+
+        // Live VU meter bar
+        ui.add_space(5.0);
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            let w = (ui.available_width() - pad).max(40.0);
+            let (meter_rect, _) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
+            let level = karaoke_mic::level();
+            ui.painter().rect_filled(meter_rect, 3.0, theme::glass(0.10));
+            if level > 0.005 {
+                let fill = Rect::from_min_size(meter_rect.min, vec2(meter_rect.width() * level, meter_rect.height()));
+                let bar_color = if level > 0.85 { Color32::from_rgb(240, 82, 82) } else { accent };
+                ui.painter().rect_filled(fill, 3.0, bar_color);
+            }
+        });
+        if mic_enabled {
+            super::pace::repaint_after(ui.ctx(), std::time::Duration::from_millis(33));
+        }
+
+        // Input device selector (inline expandable so it never spawns a nested popup)
+        let mut cfg = karaoke_mic::config();
+        let mut cfg_changed = false;
+        let mic_picker_id = egui::Id::unique("karaoke-mic-picker-open");
+        let out_picker_id = egui::Id::unique("karaoke-out-picker-open");
+        let mut mic_picker_open = ui.ctx().data(|d| d.get_temp::<bool>(mic_picker_id)).unwrap_or(false);
+        let mut out_picker_open = ui.ctx().data(|d| d.get_temp::<bool>(out_picker_id)).unwrap_or(false);
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(crate::tr!("player-karaoke-mic-device")).font(theme::semibold(12.0)).color(theme::text_dim()));
+        });
+        ui.add_space(3.0);
+        let current_in_label = if cfg.device_name.is_empty() {
+            crate::tr!("player-karaoke-mic-default").to_owned()
+        } else {
+            cfg.device_name.clone()
+        };
+        if inline_picker_header(ui, pad, &current_in_label, mic_picker_open, accent, "karaoke-in-hdr").clicked() {
+            mic_picker_open = !mic_picker_open;
+            if mic_picker_open {
+                out_picker_open = false;
+                app.mic_devices = karaoke_mic::list_input_devices();
+            }
+        }
+        if mic_picker_open {
+            let mut entries: Vec<(String, String, bool)> = Vec::with_capacity(app.mic_devices.len() + 1);
+            entries.push((String::new(), crate::tr!("player-karaoke-mic-default").to_owned(), cfg.device_name.is_empty()));
+            for dev in &app.mic_devices {
+                entries.push((dev.clone(), dev.clone(), &cfg.device_name == dev));
+            }
+            if let Some(picked_in) = inline_picker_list(ui, pad, &entries, accent, "karaoke-in-list") {
+                cfg.device_name = picked_in;
+                cfg_changed = true;
+                mic_picker_open = false;
+            }
+        }
+
+        // Output device selector (Song + Live Karaoke Mic)
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(crate::tr!("player-karaoke-output-device")).font(theme::semibold(12.0)).color(theme::text_dim()));
+        });
+        ui.add_space(3.0);
+        let current_out_id = match &app.destination {
+            crate::destination::Destination::Local(id) => id.clone(),
+            crate::destination::Destination::Remote { .. } => None,
+        };
+        let current_out_label = match &app.destination {
+            crate::destination::Destination::Local(None) => crate::tr!("player-karaoke-mic-default").to_owned(),
+            crate::destination::Destination::Local(Some(id)) => app
+                .output_devices
+                .iter()
+                .find(|d| &d.id == id)
+                .map(|d| d.name.clone())
+                .unwrap_or_else(|| {
+                    if app.destination_name.is_empty() {
+                        crate::tr!("player-karaoke-mic-default").to_owned()
+                    } else {
+                        app.destination_name.clone()
+                    }
+                }),
+            crate::destination::Destination::Remote { .. } => format!("{} (Network)", crate::tr!("player-karaoke-mic-default")),
+        };
+        if inline_picker_header(ui, pad, &current_out_label, out_picker_open, accent, "karaoke-out-hdr").clicked() {
+            out_picker_open = !out_picker_open;
+            if out_picker_open {
+                mic_picker_open = false;
+                app.output_devices = crate::audio::output_devices(current_out_id.as_deref());
+            }
+        }
+        if out_picker_open {
+            let mut entries: Vec<(String, String, bool)> = Vec::with_capacity(app.output_devices.len() + 1);
+            entries.push((
+                String::new(),
+                crate::tr!("player-karaoke-mic-default").to_owned(),
+                matches!(app.destination, crate::destination::Destination::Local(None)),
+            ));
+            for dev in &app.output_devices {
+                entries.push((
+                    dev.id.clone(),
+                    dev.name.clone(),
+                    matches!(&app.destination, crate::destination::Destination::Local(Some(id)) if id == &dev.id),
+                ));
+            }
+            if let Some(picked_out) = inline_picker_list(ui, pad, &entries, accent, "karaoke-out-list") {
+                let (dest, name, mic_out) = if picked_out.is_empty() {
+                    (crate::destination::Destination::Local(None), String::new(), None)
+                } else {
+                    let dev_name = app
+                        .output_devices
+                        .iter()
+                        .find(|d| d.id == picked_out)
+                        .map(|d| d.name.clone())
+                        .unwrap_or_default();
+                    (crate::destination::Destination::Local(Some(picked_out.clone())), dev_name, Some(picked_out))
+                };
+                crate::karaoke_mic::set_output_device(mic_out);
+                app.audio.send(crate::audio::AudioCmd::SetDestination(dest.clone()));
+                app.destination = dest;
+                app.destination_name = name;
+                out_picker_open = false;
+            }
+        }
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(mic_picker_id, mic_picker_open);
+            d.insert_temp(out_picker_id, out_picker_open);
+        });
+
+        if let Some(err) = karaoke_mic::last_error() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.add(egui::Label::new(egui::RichText::new(err).font(theme::regular(11.5)).color(Color32::from_rgb(240, 110, 110))).wrap());
+            });
+        } else {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                ui.add(egui::Label::new(egui::RichText::new(crate::tr!("player-karaoke-mic-hint")).font(theme::regular(11.0)).color(theme::text_faint())).wrap());
+            });
+        }
+
+        ui.add_space(4.0);
+        widgets::menu_divider(ui);
+        ui.add_space(4.0);
+
+        // 3) Vocal effect presets
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(crate::tr!("player-karaoke-effects")).font(theme::semibold(12.5)).color(theme::text_dim()));
+        });
+        ui.add_space(4.0);
+        let preset_label = |p: MicEffectPreset| match p {
+            MicEffectPreset::Clean => crate::tr!("player-karaoke-preset-clean"),
+            MicEffectPreset::KaraokeHall => crate::tr!("player-karaoke-preset-hall"),
+            MicEffectPreset::Studio => crate::tr!("player-karaoke-preset-studio"),
+            MicEffectPreset::Concert => crate::tr!("player-karaoke-preset-concert"),
+            MicEffectPreset::Warm => crate::tr!("player-karaoke-preset-warm"),
+            MicEffectPreset::Custom => "Custom",
+        };
+        let row1 = [MicEffectPreset::Clean, MicEffectPreset::KaraokeHall, MicEffectPreset::Studio];
+        let row2 = [MicEffectPreset::Concert, MicEffectPreset::Warm];
+        for row_presets in [row1.as_slice(), row2.as_slice()] {
+            ui.horizontal(|ui| {
+                ui.add_space(pad);
+                let gap = 6.0;
+                ui.spacing_mut().item_spacing.x = gap;
+                let each = (ui.available_width() - pad - gap * (row_presets.len() - 1) as f32) / row_presets.len() as f32;
+                for &preset in row_presets {
+                    if widgets::chip_at_least(ui, preset_label(preset), cfg.preset == preset, each).clicked() {
+                        preset.apply(&mut cfg);
+                        cfg_changed = true;
+                    }
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        // 4) Fine-tune effect sliders
+        let prev = cfg.clone();
+        let mut vol_pct = (cfg.gain * 100.0).round();
+        tempo_slider(ui, crate::tr!("player-karaoke-mic-volume"), &format!("{}%", vol_pct as i32), &mut vol_pct, (0.0, 250.0, 5.0), 100.0);
+        cfg.gain = vol_pct / 100.0;
+
+        let mut echo_pct = (cfg.echo_mix * 100.0).round();
+        tempo_slider(ui, crate::tr!("player-karaoke-mic-echo"), &format!("{}%", echo_pct as i32), &mut echo_pct, (0.0, 80.0, 2.0), 28.0);
+        cfg.echo_mix = echo_pct / 100.0;
+
+        let mut delay_ms = cfg.echo_delay_ms.round();
+        tempo_slider(ui, crate::tr!("player-karaoke-mic-delay"), &format!("{} ms", delay_ms as i32), &mut delay_ms, (80.0, 450.0, 10.0), 230.0);
+        cfg.echo_delay_ms = delay_ms;
+
+        let mut rev_pct = (cfg.reverb_mix * 100.0).round();
+        tempo_slider(ui, crate::tr!("player-karaoke-mic-reverb"), &format!("{}%", rev_pct as i32), &mut rev_pct, (0.0, 80.0, 2.0), 32.0);
+        cfg.reverb_mix = rev_pct / 100.0;
+
+        let mut warmth_pct = (cfg.warmth * 100.0).round();
+        let warmth_lbl = if warmth_pct > 0.0 {
+            format!("+{}%", warmth_pct as i32)
+        } else {
+            format!("{}%", warmth_pct as i32)
+        };
+        tempo_slider(ui, crate::tr!("player-karaoke-mic-warmth"), &warmth_lbl, &mut warmth_pct, (-50.0, 100.0, 5.0), 18.0);
+        cfg.warmth = warmth_pct / 100.0;
+
+        let mut gate_pct = (cfg.noise_gate * 1000.0).round();
+        tempo_slider(ui, crate::tr!("player-karaoke-mic-gate"), &format!("{}%", (gate_pct / 10.0).round() as i32), &mut gate_pct, (0.0, 100.0, 2.0), 15.0);
+        cfg.noise_gate = gate_pct / 1000.0;
+
+        let fx_edited = (cfg.echo_mix - prev.echo_mix).abs() > 1e-4
+            || (cfg.echo_delay_ms - prev.echo_delay_ms).abs() > 0.5
+            || (cfg.reverb_mix - prev.reverb_mix).abs() > 1e-4
+            || (cfg.warmth - prev.warmth).abs() > 1e-4
+            || (cfg.noise_gate - prev.noise_gate).abs() > 1e-5;
+        if fx_edited {
+            cfg.preset = MicEffectPreset::Custom;
+            cfg_changed = true;
+        } else if (cfg.gain - prev.gain).abs() > 1e-4 {
+            cfg_changed = true;
+        }
+
+        widgets::menu_divider(ui);
+        ui.add_space(4.0);
+
+        // 4) Timing sync (Bluetooth / Mic latency compensation)
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            ui.label(egui::RichText::new(crate::tr!("player-karaoke-timing")).font(theme::semibold(12.5)).color(theme::text_dim()));
+        });
+        ui.add_space(4.0);
+
+        let mut audio_sync_f = cfg.sync_ms as f32;
+        let audio_sync_lbl = if cfg.sync_ms < 0 {
+            format!("{} ms ({})", cfg.sync_ms, crate::tr!("player-karaoke-sync-delay-song"))
+        } else if cfg.sync_ms > 0 {
+            format!("+{} ms ({})", cfg.sync_ms, crate::tr!("player-karaoke-sync-delay-mic"))
+        } else {
+            "0 ms".to_owned()
+        };
+        tempo_slider(ui, crate::tr!("player-karaoke-audio-sync"), &audio_sync_lbl, &mut audio_sync_f, (-500.0, 500.0, 10.0), 0.0);
+        cfg.sync_ms = (audio_sync_f.round() as i32).clamp(-500, 500);
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            let gap = 6.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let each = (ui.available_width() - pad - gap * 2.0) / 3.0;
+            if widgets::chip_at_least(ui, "-50 ms", false, each).clicked() {
+                cfg.sync_ms = (cfg.sync_ms - 50).clamp(-500, 500);
+            }
+            if widgets::chip_at_least(ui, "0 ms", cfg.sync_ms == 0, each).clicked() {
+                cfg.sync_ms = 0;
+            }
+            if widgets::chip_at_least(ui, "+50 ms", false, each).clicked() {
+                cfg.sync_ms = (cfg.sync_ms + 50).clamp(-500, 500);
+            }
+        });
+
+        ui.add_space(6.0);
+
+        let mut lyrics_sync_f = cfg.lyrics_sync_ms as f32;
+        let lyrics_sync_lbl = if cfg.lyrics_sync_ms < 0 {
+            format!("{} ms ({})", cfg.lyrics_sync_ms, crate::tr!("player-karaoke-sync-later"))
+        } else if cfg.lyrics_sync_ms > 0 {
+            format!("+{} ms ({})", cfg.lyrics_sync_ms, crate::tr!("player-karaoke-sync-earlier"))
+        } else {
+            "0 ms".to_owned()
+        };
+        tempo_slider(ui, crate::tr!("player-karaoke-lyrics-sync"), &lyrics_sync_lbl, &mut lyrics_sync_f, (-500.0, 500.0, 10.0), 0.0);
+        cfg.lyrics_sync_ms = (lyrics_sync_f.round() as i32).clamp(-500, 500);
+        ui.horizontal(|ui| {
+            ui.add_space(pad);
+            let gap = 6.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let each = (ui.available_width() - pad - gap * 2.0) / 3.0;
+            if widgets::chip_at_least(ui, "-50 ms", false, each).clicked() {
+                cfg.lyrics_sync_ms = (cfg.lyrics_sync_ms - 50).clamp(-500, 500);
+            }
+            if widgets::chip_at_least(ui, "0 ms", cfg.lyrics_sync_ms == 0, each).clicked() {
+                cfg.lyrics_sync_ms = 0;
+            }
+            if widgets::chip_at_least(ui, "+50 ms", false, each).clicked() {
+                cfg.lyrics_sync_ms = (cfg.lyrics_sync_ms + 50).clamp(-500, 500);
+            }
+        });
+
+        if cfg.sync_ms != prev.sync_ms || cfg.lyrics_sync_ms != prev.lyrics_sync_ms {
+            cfg_changed = true;
+        }
+
+        ui.add_space(4.0);
+        widgets::menu_divider(ui);
+        if widgets::menu_action(ui, Some(icon::HISTORY), crate::tr!("player-karaoke-mic-reset")) {
+            let dev = cfg.device_name.clone();
+            cfg = karaoke_mic::MicConfig { device_name: dev, ..karaoke_mic::MicConfig::default() };
+            cfg_changed = true;
+        }
+
+        if cfg_changed {
+            app.audio.status.set_song_delay_ms((-cfg.sync_ms).max(0) as u32);
+            karaoke_mic::set_config(cfg);
+        }
+        ui.add_space(4.0);
+            });
+    });
+}
+
+/// Inline dropdown header rendered inside the Karaoke Studio scroll area (no nested popup).
+fn inline_picker_header(ui: &mut Ui, pad: f32, current: &str, open: bool, accent: Color32, id_salt: &str) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        let w = (ui.available_width() - pad).max(120.0);
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let bg = if open {
+            theme::glass(0.14)
+        } else if resp.hovered() {
+            theme::glass(0.11)
+        } else {
+            theme::glass(0.07)
+        };
+        let stroke = if open {
+            egui::Stroke::new(1.0, theme::with_alpha(accent, 0.7))
+        } else {
+            egui::Stroke::new(1.0, theme::glass(0.14))
+        };
+        ui.painter().rect_filled(rect, 7.0, bg);
+        ui.painter().rect_stroke(rect, 7.0, stroke, egui::StrokeKind::Inside);
+        widgets::text_at(
+            ui,
+            pos2(rect.left() + 10.0, rect.center().y - 7.0),
+            current,
+            theme::regular(12.5),
+            theme::text(),
+            (rect.width() - 32.0).max(40.0),
+        );
+        let chevron = if open { icon::CHEVRON_UP } else { icon::CHEVRON_DOWN };
+        icon_at(ui, pos2(rect.right() - 14.0, rect.center().y), chevron, 13.0, theme::text_dim());
+        let _ = id_salt;
+        resp
+    })
+    .inner
+}
+
+/// Inline selectable device list rendered directly inside the Karaoke Studio popup.
+fn inline_picker_list(
+    ui: &mut Ui,
+    pad: f32,
+    entries: &[(String, String, bool)],
+    accent: Color32,
+    id_salt: &str,
+) -> Option<String> {
+    let mut picked: Option<String> = None;
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.add_space(pad);
+        let w = (ui.available_width() - pad).max(120.0);
+        egui::Frame::NONE
+            .fill(theme::glass(0.05))
+            .stroke(egui::Stroke::new(1.0, theme::glass(0.10)))
+            .corner_radius(8.0)
+            .inner_margin(egui::Margin::symmetric(4, 4))
+            .show(ui, |ui| {
+                ui.set_width((w - 8.0).max(100.0));
+                egui::ScrollArea::vertical()
+                    .id_salt(id_salt)
+                    .max_height(150.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (idx, (id, label, selected)) in entries.iter().enumerate() {
+                            let row_w = ui.available_width().max(80.0);
+                            let (rect, resp) = ui.allocate_exact_size(vec2(row_w, 28.0), Sense::click());
+                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let bg = if *selected {
+                                theme::with_alpha(accent, 0.22)
+                            } else if resp.hovered() {
+                                theme::glass(0.10)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            if bg != Color32::TRANSPARENT {
+                                ui.painter().rect_filled(rect, 6.0, bg);
+                            }
+                            let text_color = if *selected { theme::text() } else { theme::text_dim() };
+                            widgets::text_at(
+                                ui,
+                                pos2(rect.left() + 8.0, rect.center().y - 7.0),
+                                label,
+                                if *selected { theme::semibold(12.0) } else { theme::regular(12.0) },
+                                text_color,
+                                (rect.width() - 28.0).max(40.0),
+                            );
+                            if *selected {
+                                icon_at(ui, pos2(rect.right() - 12.0, rect.center().y), icon::CHECK, 13.0, accent);
+                            }
+                            if resp.clicked() {
+                                picked = Some(id.clone());
+                            }
+                            let _ = idx;
+                        }
+                    });
+            });
+    });
+    picked
+}
+
 /// One of the speed card's sliders: its name and value over it.
 fn tempo_slider(ui: &mut Ui, name: &str, value: &str, v: &mut f32, range: (f32, f32, f32), home: f32) {
     let pad = 10.0;
@@ -1984,15 +2508,15 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
         // A record peeking out of the thumbnail takes room before the title.
         let song_x = art_x + art_side / 2.0 + 14.0 + chrome.disc_secs.map_or(0.0, |_| art_side * 0.46);
         // Leave room for the right-hand controls even when volume has folded into its icon.
-        let middle_room = row.right() - 240.0 - speed_w - song_tail - song_x;
+        let middle_room = row.right() - 280.0 - speed_w - song_tail - song_x;
         let song_end = song_x + if track.is_some() { song_text.min(title_w(middle_room)) + song_tail } else { 0.0 };
         (art_x, song_x, middle_room, song_end)
     };
-    // Room between the repeat button's edge (plus a gap) and the speed/output/lyrics/queue/expand/
+    // Room between the repeat button's edge (plus a gap) and the speed/output/karaoke/lyrics/queue/expand/
     // mini player buttons. The volume with its slider takes 140 px plus the time; the icon alone, 36.
     // (Transport tightened, volume folded into its icon, room for the time.)
     let fits = |song_end: f32| {
-        let free = |half: f32| row.right() - 200.0 - speed_w - if song_middle { song_end } else { row.center().x + half + 12.0 };
+        let free = |half: f32| row.right() - 240.0 - speed_w - if song_middle { song_end } else { row.center().x + half + 12.0 };
         let tight = free(141.0) < 140.0 + time_w;
         let half = if tight { 125.0 } else { 141.0 };
         let compact_vol = free(half) < 140.0 + time_w || chrome.volume_on_hover || chrome.hide_volume;
@@ -2394,6 +2918,8 @@ pub fn player_bar(app: &mut App, ui: &mut Ui, now: f64) {
     let opened = out.clicked();
     let popup = widgets::menu_popup(&out).align(egui::RectAlign::TOP_END).align_alternatives(&[egui::RectAlign::BOTTOM_END]);
     super::pages::play_on_menu(app, opened, popup, 320.0);
+    karaoke_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);
+    rx -= right_button_step;
     if app.tempo_on {
         tempo_button(app, ui, button_rect(rx), size, bar_rest, accent, dot_floor);
         rx -= right_button_step;
@@ -2771,6 +3297,199 @@ pub fn toast(app: &mut App, ctx: &egui::Context, now: f64) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(hold - age));
     } else if age < hold + theme::secs(0.4) as f32 {
         ctx.request_repaint();
+    }
+}
+
+/// Floating progress bar for MDX-Net model download, loading, and vocal separation.
+/// Shows briefly in the center for 5 seconds, then moves to the bottom-left as a small
+/// circular percentage badge so it doesn't obstruct the UI.
+pub fn karaoke_progress(app: &mut App, ctx: &egui::Context, now: f64) {
+    use crate::karaoke_audio::{KaraokeModel, Stage};
+    let Some(job) = &mut app.karaoke_busy else { return };
+    if job.started_at < 0.0 {
+        job.started_at = now;
+    }
+    let elapsed = (now - job.started_at).max(0.0);
+    let (stage, pct) = job.progress.get();
+    let Some(msg) = app.karaoke_progress_text() else { return };
+
+    let tl = app.look().app.toast_look.clone();
+    let screen = ctx.content_rect();
+    let toast_visible = app.toast.as_ref().is_some_and(|(_, shown)| *shown >= 0.0);
+    let bar_h_ui = app.bar_height();
+    let center_y = if screen.height() < 200.0 {
+        screen.center().y + 22.0
+    } else if toast_visible {
+        screen.bottom() - (bar_h_ui + 74.0)
+    } else {
+        screen.bottom() - (bar_h_ui + 16.0)
+    };
+    let center_pos = Pos2::new(screen.center().x, center_y);
+
+    let circle_d = 44.0f32;
+    let corner_pos = Pos2::new(
+        screen.left() + 18.0 + circle_d * 0.5,
+        if screen.height() < 200.0 {
+            screen.center().y + 22.0
+        } else {
+            screen.bottom() - (bar_h_ui + 14.0)
+        },
+    );
+
+    const HOLD_CENTER_SECS: f64 = 5.0;
+    const MOVE_SECS: f64 = 0.35;
+    let collapse_t = if theme::anim_off() {
+        if elapsed >= HOLD_CENTER_SECS { 1.0 } else { 0.0 }
+    } else {
+        theme::ease_in_out(((elapsed - HOLD_CENTER_SECS) / MOVE_SECS) as f32)
+    };
+    if elapsed < HOLD_CENTER_SECS {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((HOLD_CENTER_SECS - elapsed).min(0.2)));
+    } else if collapse_t < 1.0 {
+        ctx.request_repaint();
+    }
+
+    let pos = Pos2::new(
+        egui::lerp(center_pos.x..=corner_pos.x, collapse_t),
+        egui::lerp(center_pos.y..=corner_pos.y, collapse_t),
+    );
+    let bar_width = (screen.width() - 32.0).clamp(200.0, 380.0);
+    let mut cancel_clicked = false;
+    let id = egui::Id::unique("karaoke_progress");
+    let glass = app.look().app.glass.toast.filter(|_| crate::shader::glass_ready());
+    let fill_color = match crate::preset::hex(&tl.color).filter(|_| !theme::light()) {
+        Some(c) if glass.is_none() && tl.alpha < 0.6 && tl.text_color.is_empty() && c.r() as u32 + c.g() as u32 + c.b() as u32 > 380 => theme::menu_fill_solid(),
+        Some(c) => theme::with_alpha(c, if glass.is_some() { tl.alpha } else { tl.alpha.max(0.85) }),
+        None if glass.is_some() => theme::menu_fill(),
+        None => theme::menu_fill_solid(),
+    };
+    let border_stroke = egui::Stroke::new(tl.border[1], theme::glass(tl.border[0]));
+    let color = crate::preset::hex(&tl.text_color).filter(|_| !theme::light()).unwrap_or_else(theme::text);
+    let dim = theme::with_alpha(color, 0.68);
+    let accent = app.accent_color();
+
+    egui::Area::new(id)
+        .order(egui::Order::Tooltip)
+        .pivot(Align2::CENTER_BOTTOM)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            if collapse_t < 0.5 {
+                let fade = 1.0 - collapse_t * 2.0;
+                ui.set_opacity(fade);
+                let w = egui::lerp(bar_width..=circle_d, collapse_t);
+                let radius = egui::lerp(tl.radius.clamp(0.0, 40.0)..=(circle_d * 0.5), collapse_t);
+                if let (Some(g), Some(last)) = (glass, ctx.memory(|m| m.area_rect(id))) {
+                    crate::shader::frost(ui.painter(), last, crate::shader::Frost { look: g, radius, opacity: fade, fade: 0.0 });
+                }
+                egui::Frame::new()
+                    .fill(fill_color)
+                    .stroke(border_stroke)
+                    .corner_radius(radius as u8)
+                    .inner_margin(egui::Margin::symmetric(16, 10))
+                    .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: theme::shade(0.45) })
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(msg.as_str()).font(theme::regular(13.0)).color(color));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let (cr, cresp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                                let cresp = named(cresp, crate::tr!("player-karaoke-off")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                                if cresp.hovered() {
+                                    ui.painter().circle_filled(cr.center(), 10.0, theme::glass(0.14));
+                                }
+                                let c_fg = if cresp.hovered() { color } else { dim };
+                                let s = 4.0;
+                                ui.painter().line_segment([cr.center() + vec2(-s, -s), cr.center() + vec2(s, s)], egui::Stroke::new(1.5, c_fg));
+                                ui.painter().line_segment([cr.center() + vec2(-s, s), cr.center() + vec2(s, -s)], egui::Stroke::new(1.5, c_fg));
+                                cancel_clicked = cresp.clicked();
+
+                                if matches!(stage, Stage::Downloading | Stage::Separating) {
+                                    ui.add_space(4.0);
+                                    ui.label(egui::RichText::new(format!("{pct}%")).font(theme::semibold(12.5)).color(dim));
+                                }
+                            });
+                        });
+
+                        ui.add_space(6.0);
+                        let (track_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+                        ui.painter().rect_filled(track_rect, 3.0, theme::glass(0.18));
+
+                        match stage {
+                            Stage::Downloading | Stage::Separating => {
+                                let frac = (f32::from(pct) / 100.0).clamp(0.0, 1.0);
+                                if frac > 0.0 {
+                                    let fill_rect = Rect::from_min_size(track_rect.min, vec2(track_rect.width() * frac, track_rect.height()));
+                                    ui.painter().rect_filled(fill_rect, 3.0, accent);
+                                }
+                            }
+                            Stage::Idle | Stage::Loading => {
+                                let t = (now * 1.1).fract() as f32;
+                                let pill_w = (track_rect.width() * 0.28).max(24.0);
+                                let travel = (track_rect.width() - pill_w).max(0.0);
+                                let x0 = track_rect.left() + travel * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+                                let fill_rect = Rect::from_min_size(Pos2::new(x0, track_rect.top()), vec2(pill_w, track_rect.height()));
+                                ui.painter().rect_filled(fill_rect, 3.0, accent);
+                                ctx.request_repaint();
+                            }
+                        }
+                    });
+            } else {
+                let fade = ((collapse_t - 0.5) * 2.0).clamp(0.0, 1.0);
+                ui.set_opacity(fade);
+                let (rect, resp) = ui.allocate_exact_size(vec2(circle_d, circle_d), Sense::click());
+                let resp = named(resp, &msg)
+                    .on_hover_text(format!("{msg}\n{}", crate::tr!("player-karaoke-off")))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                cancel_clicked = resp.clicked();
+
+                let center = rect.center();
+                let outer_r = circle_d * 0.5;
+                if let Some(g) = glass {
+                    crate::shader::frost(ui.painter(), rect, crate::shader::Frost { look: g, radius: outer_r, opacity: fade, fade: 0.0 });
+                }
+                ui.painter().circle(
+                    center,
+                    outer_r,
+                    if resp.hovered() { theme::menu_fill_solid() } else { fill_color },
+                    border_stroke,
+                );
+
+                let ring_r = outer_r - 4.5;
+                ui.painter().circle_stroke(center, ring_r, egui::Stroke::new(2.5, theme::glass(0.2)));
+
+                let paint_arc = |start_angle: f32, sweep: f32| {
+                    let steps = ((sweep.abs() / std::f32::consts::TAU) * 40.0).ceil().max(4.0) as usize;
+                    let pts: Vec<Pos2> = (0..=steps)
+                        .map(|i| {
+                            let a = start_angle + sweep * (i as f32 / steps as f32);
+                            center + vec2(a.cos() * ring_r, a.sin() * ring_r)
+                        })
+                        .collect();
+                    ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(2.6, accent)));
+                };
+
+                match stage {
+                    Stage::Downloading | Stage::Separating => {
+                        if pct > 0 {
+                            let sweep = std::f32::consts::TAU * (f32::from(pct) / 100.0).clamp(0.0, 1.0);
+                            paint_arc(-std::f32::consts::FRAC_PI_2, sweep);
+                        }
+                        let label = if resp.hovered() { "\u{2715}".to_owned() } else { format!("{pct}%") };
+                        ui.painter().text(center, Align2::CENTER_CENTER, label, theme::semibold(11.0), color);
+                    }
+                    Stage::Idle | Stage::Loading => {
+                        let start = (now * 3.5) as f32;
+                        paint_arc(start, std::f32::consts::FRAC_PI_2 * 1.4);
+                        let label = if resp.hovered() { "\u{2715}" } else { "\u{2026}" };
+                        ui.painter().text(center, Align2::CENTER_CENTER, label, theme::semibold(12.0), color);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+        });
+
+    if cancel_clicked {
+        app.set_karaoke_model(KaraokeModel::Off);
     }
 }
 

@@ -1017,16 +1017,184 @@ fn parse_mp4_elst(mut head: &[u8]) -> Option<Mp4Elst> {
     })
 }
 
-/// Pre-decoded interleaved stereo f32 PCM at a fixed sample rate (used by AI Karaoke mode).
+/// Lazy original-track decoder resampled to `PcmSource::rate` stereo f32, used whenever
+/// the user seeks into a part of the song that MDX-Net has not processed yet.
+struct FallbackDecoder {
+    dec: Box<TrackDecoder>,
+    channels: usize,
+    src_rate: u32,
+    out_rate: u32,
+    pos_samples: usize,
+    ratio: f64,
+    phase: f64,
+    prev_l: f32,
+    prev_r: f32,
+    cur_l: f32,
+    cur_r: f32,
+    primed: bool,
+    eof: bool,
+}
+
+impl FallbackDecoder {
+    fn open(shared: Arc<Shared>, out_rate: u32, start_sample_idx: usize) -> Option<Self> {
+        use rodio::Source as _;
+        let mut dec = decoder(shared, start_sample_idx > 0).ok()?;
+        let channels = (dec.channels().get() as usize).max(1);
+        let src_rate = dec.sample_rate().get().max(1);
+        let start_frame = start_sample_idx / 2;
+        if start_frame > 0 {
+            let dur = Duration::from_secs_f64(start_frame as f64 / f64::from(out_rate));
+            let _ = dec.try_seek(dur);
+        }
+        Some(Self {
+            dec: Box::new(dec),
+            channels,
+            src_rate,
+            out_rate: out_rate.max(1),
+            pos_samples: start_sample_idx & !1,
+            ratio: f64::from(src_rate) / f64::from(out_rate.max(1)),
+            phase: 0.0,
+            prev_l: 0.0,
+            prev_r: 0.0,
+            cur_l: 0.0,
+            cur_r: 0.0,
+            primed: false,
+            eof: false,
+        })
+    }
+
+    fn next_src_frame(&mut self) -> Option<(f32, f32)> {
+        let l = self.dec.next()?;
+        let mut r = l;
+        for ch in 1..self.channels {
+            let s = self.dec.next().unwrap_or(0.0);
+            if ch == 1 {
+                r = s;
+            }
+        }
+        Some((l, r))
+    }
+
+    fn seek_to(&mut self, sample_idx: usize) {
+        use rodio::Source as _;
+        let target = sample_idx & !1;
+        if target == self.pos_samples && !self.eof {
+            return;
+        }
+        let dur = Duration::from_secs_f64((target / 2) as f64 / f64::from(self.out_rate));
+        if self.dec.try_seek(dur).is_ok() {
+            self.pos_samples = target;
+            self.phase = 0.0;
+            self.primed = false;
+            self.eof = false;
+        }
+    }
+
+    fn read_stereo(&mut self, dst: &mut Vec<f32>, max_samples: usize) -> bool {
+        dst.clear();
+        if self.eof {
+            return false;
+        }
+        let frames = (max_samples / 2).max(1);
+        if self.src_rate == self.out_rate {
+            for _ in 0..frames {
+                let Some((l, r)) = self.next_src_frame() else {
+                    self.eof = true;
+                    break;
+                };
+                dst.push(l);
+                dst.push(r);
+            }
+        } else {
+            if !self.primed {
+                let Some((l0, r0)) = self.next_src_frame() else {
+                    self.eof = true;
+                    return false;
+                };
+                self.prev_l = l0;
+                self.prev_r = r0;
+                if let Some((l1, r1)) = self.next_src_frame() {
+                    self.cur_l = l1;
+                    self.cur_r = r1;
+                } else {
+                    self.cur_l = l0;
+                    self.cur_r = r0;
+                }
+                self.phase = 0.0;
+                self.primed = true;
+            }
+            for _ in 0..frames {
+                let t = self.phase as f32;
+                dst.push(self.prev_l + (self.cur_l - self.prev_l) * t);
+                dst.push(self.prev_r + (self.cur_r - self.prev_r) * t);
+                self.phase += self.ratio;
+                while self.phase >= 1.0 {
+                    self.phase -= 1.0;
+                    self.prev_l = self.cur_l;
+                    self.prev_r = self.cur_r;
+                    if let Some((nl, nr)) = self.next_src_frame() {
+                        self.cur_l = nl;
+                        self.cur_r = nr;
+                    } else {
+                        self.eof = true;
+                        break;
+                    }
+                }
+                if self.eof {
+                    break;
+                }
+            }
+        }
+        self.pos_samples += dst.len();
+        !dst.is_empty()
+    }
+}
+
+/// Pre-decoded or progressively streamed interleaved stereo f32 PCM at a fixed sample rate (used by AI Karaoke mode).
 pub struct PcmSource {
-    samples: Arc<Vec<f32>>,
+    pcm: Arc<crate::karaoke_audio::StreamingPcm>,
     rate: u32,
     pos: usize,
+    buf: Vec<f32>,
+    buf_pos: usize,
+    fallback: Option<FallbackDecoder>,
+    was_fallback: bool,
+    xfade_buf: Vec<f32>,
 }
 
 impl PcmSource {
-    pub fn new(samples: Arc<Vec<f32>>, rate: u32) -> Self {
-        Self { samples, rate: rate.max(1), pos: 0 }
+    pub fn new(pcm: Arc<crate::karaoke_audio::StreamingPcm>, rate: u32) -> Self {
+        Self {
+            pcm,
+            rate: rate.max(1),
+            pos: 0,
+            buf: Vec::new(),
+            buf_pos: 0,
+            fallback: None,
+            was_fallback: false,
+            xfade_buf: Vec::new(),
+        }
+    }
+
+    pub fn pcm(&self) -> Arc<crate::karaoke_audio::StreamingPcm> {
+        self.pcm.clone()
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    fn read_fallback_block(&mut self, max_samples: usize) -> bool {
+        if self.fallback.is_none()
+            && let Some(shared) = self.pcm.fallback()
+        {
+            self.fallback = FallbackDecoder::open(shared, self.rate, self.pos);
+        }
+        if let Some(fb) = self.fallback.as_mut() {
+            fb.seek_to(self.pos);
+            return fb.read_stereo(&mut self.buf, max_samples);
+        }
+        false
     }
 }
 
@@ -1034,7 +1202,43 @@ impl Iterator for PcmSource {
     type Item = rodio::Sample;
 
     fn next(&mut self) -> Option<rodio::Sample> {
-        let s = *self.samples.get(self.pos)?;
+        use crate::karaoke_audio::ReadStatus;
+        if self.buf_pos >= self.buf.len() {
+            self.buf_pos = 0;
+            match self.pcm.read_block_live(self.pos, &mut self.buf, 1024) {
+                ReadStatus::Processed => {
+                    // Smooth ~3ms crossfade when MDX-Net catches up to live fallback playback.
+                    if self.was_fallback && !self.buf.is_empty() {
+                        if let Some(fb) = self.fallback.as_mut() {
+                            fb.seek_to(self.pos);
+                            let n = self.buf.len().min(256);
+                            if fb.read_stereo(&mut self.xfade_buf, n) {
+                                let len = self.xfade_buf.len().min(self.buf.len());
+                                for i in 0..len {
+                                    let t = (i / 2) as f32 / (len / 2).max(1) as f32;
+                                    self.buf[i] = self.xfade_buf[i] * (1.0 - t) + self.buf[i] * t;
+                                }
+                            }
+                        }
+                        self.was_fallback = false;
+                    }
+                }
+                ReadStatus::Pending => {
+                    // Play original track seamlessly until MDX-Net processes this position.
+                    if self.read_fallback_block(1024) {
+                        self.was_fallback = true;
+                    } else if !self.pcm.read_block(self.pos, &mut self.buf, 1024) || self.buf.is_empty() {
+                        return None;
+                    }
+                }
+                ReadStatus::Eof => return None,
+            }
+            if self.buf.is_empty() {
+                return None;
+            }
+        }
+        let s = self.buf[self.buf_pos];
+        self.buf_pos += 1;
         self.pos += 1;
         Some(s)
     }
@@ -1042,7 +1246,7 @@ impl Iterator for PcmSource {
 
 impl rodio::Source for PcmSource {
     fn current_span_len(&self) -> Option<usize> {
-        Some(self.samples.len().saturating_sub(self.pos))
+        Some(self.pcm.remaining_from(self.pos))
     }
 
     fn channels(&self) -> rodio::ChannelCount {
@@ -1054,14 +1258,16 @@ impl rodio::Source for PcmSource {
     }
 
     fn total_duration(&self) -> Option<Duration> {
-        let frames = self.samples.len() / 2;
-        Some(Duration::from_secs_f64(frames as f64 / f64::from(self.rate)))
+        let frames = self.pcm.total_frames();
+        (frames > 0).then(|| Duration::from_secs_f64(frames as f64 / f64::from(self.rate)))
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
         let frame = (pos.as_secs_f64() * f64::from(self.rate)).round() as usize;
-        let idx = frame.saturating_mul(2).min(self.samples.len());
+        let idx = frame.saturating_mul(2).min(self.pcm.max_len());
         self.pos = idx;
+        self.buf.clear();
+        self.buf_pos = 0;
         Ok(())
     }
 }

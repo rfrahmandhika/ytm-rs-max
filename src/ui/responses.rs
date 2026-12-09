@@ -254,28 +254,36 @@ impl App {
                     c.url = clip;
                 }
             }
-            Resp::KaraokeReady { track_id, generation, samples } => {
-                if self.karaoke_busy.as_ref().is_some_and(|(id, g, _, _)| *id == track_id && *g == generation) {
+            Resp::KaraokeReady { track_id, generation, pcm } => {
+                let already_swapped = self
+                    .karaoke_busy
+                    .as_ref()
+                    .is_some_and(|j| j.track_id == track_id && j.generation == generation && j.swapped);
+                if self.karaoke_busy.as_ref().is_some_and(|j| j.track_id == track_id && j.generation == generation) {
                     self.karaoke_busy = None;
                 }
                 if self.karaoke_model == crate::karaoke_audio::KaraokeModel::MdxNet
                     && self.generation == generation
                     && self.current().is_some_and(|t| t.id == track_id)
                 {
-                    self.karaoke_cache = Some((track_id, samples.clone()));
-                    let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
-                        samples,
-                        crate::karaoke_audio::TARGET_RATE,
-                    ));
-                    self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation, decoder: dec });
-                    self.toast(crate::tr!("karaoke-ready-mdx"));
+                    self.karaoke_cache = Some((track_id.clone(), pcm.clone()));
+                    self.karaoke_active = Some((track_id, generation));
+                    if !already_swapped {
+                        let dec = crate::stream::TrackDecoder::Pcm(crate::stream::PcmSource::new(
+                            pcm,
+                            crate::karaoke_audio::TARGET_RATE,
+                        ));
+                        self.audio.send(crate::audio::AudioCmd::SwapKaraoke { generation, decoder: dec });
+                        self.toast(crate::tr!("karaoke-ready-mdx"));
+                    }
                 }
             }
             Resp::KaraokeFailed { track_id, generation, error } => {
-                if self.karaoke_busy.as_ref().is_some_and(|(id, g, _, _)| *id == track_id && *g == generation) {
+                if self.karaoke_busy.as_ref().is_some_and(|j| j.track_id == track_id && j.generation == generation) {
                     self.karaoke_busy = None;
                 }
                 if self.karaoke_model == crate::karaoke_audio::KaraokeModel::MdxNet && self.generation == generation {
+                    self.karaoke_active = None;
                     self.karaoke_model = crate::karaoke_audio::KaraokeModel::Off;
                     self.toast(crate::tr!("karaoke-failed", error = error));
                 }

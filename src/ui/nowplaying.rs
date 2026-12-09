@@ -102,6 +102,16 @@ pub fn overlay(app: &mut App, ctx: &egui::Context, now: f64) {
 /// Clean 16:9 focus view for lyrics video recording: animated backdrop, cover + synced
 /// lyrics, no top/bottom bars, and a thin progress line along the bottom edge.
 pub fn recording_view(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) -> Rect {
+    recording_canvas_view(app, ui, screen, now, false)
+}
+
+/// Clean 16:9 Apple-style minimalist thumbnail view: keeps left cover + title card and
+/// ambient blurred cover backdrop, replacing the right lyrics pane with centered title/artist/watermark.
+pub fn thumbnail_view(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) -> Rect {
+    recording_canvas_view(app, ui, screen, now, true)
+}
+
+fn recording_canvas_view(app: &mut App, ui: &mut Ui, screen: Rect, now: f64, thumbnail_mode: bool) -> Rect {
     let canvas = crate::recorder::fit_16_9(screen);
     ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
     let Some(track) = app.current().cloned() else { return canvas };
@@ -119,8 +129,10 @@ pub fn recording_view(app: &mut App, ui: &mut Ui, screen: Rect, now: f64) -> Rec
             backdrop(app, ui, canvas, canvas, rec_now, behind);
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content));
             child.set_clip_rect(canvas);
-            np_content(app, &mut child, content, &track, None, false, app.no_lyrics(), rec_now);
-            recording_progress(app, ui, canvas);
+            np_content_ex(app, &mut child, content, &track, None, false, !thumbnail_mode && app.no_lyrics(), rec_now, thumbnail_mode.then_some(canvas));
+            if !thumbnail_mode {
+                recording_progress(app, ui, canvas);
+            }
         });
     app.fullscreen = was_fs;
     canvas
@@ -653,7 +665,23 @@ fn panel_motion(app: &App, ctx: &egui::Context, track_id: &str, no_lyrics: bool,
 /// What's under the header: the video, or the cover and the panel beside it.
 #[allow(clippy::too_many_arguments)]
 fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::Track, video: Option<&crate::model::Track>, video_lyrics: bool, no_lyrics: bool, now: f64) {
+    np_content_ex(app, ui, content, track, video, video_lyrics, no_lyrics, now, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn np_content_ex(
+    app: &mut App,
+    ui: &mut Ui,
+    content: Rect,
+    track: &crate::model::Track,
+    video: Option<&crate::model::Track>,
+    video_lyrics: bool,
+    no_lyrics: bool,
+    now: f64,
+    thumbnail_canvas: Option<Rect>,
+) {
     use crate::preset::{Layout, Side};
+    let thumbnail_mode = thumbnail_canvas.is_some();
     let look = app.look();
     let cs = &look.cover;
     let layout = cs.layout_in(app.fullscreen);
@@ -678,7 +706,12 @@ fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::T
         app.glow = None;
         app.restore_art();
     }
-    let PanelMotion { tab: panel_tab, p, panel_vis, art_vis } = panel_motion(app, ui.ctx(), &track.id, no_lyrics, now);
+    let PanelMotion { tab: panel_tab, mut p, mut panel_vis, mut art_vis } = panel_motion(app, ui.ctx(), &track.id, no_lyrics, now);
+    if thumbnail_mode {
+        p = 1.0;
+        panel_vis = 1.0;
+        art_vis = 0.0;
+    }
     let ppp = ui.ctx().pixels_per_point();
     let window_w = ui.ctx().content_rect().width();
     // The cover gliding between its two places (wide layouts): a gentle S-curve.
@@ -789,6 +822,10 @@ fn np_content(app: &mut App, ui: &mut Ui, content: Rect, track: &crate::model::T
         info_card(app, &mut card, card_at, track);
     }
     if panel_vis <= 0.001 {
+        return;
+    }
+    if let Some(canvas) = thumbnail_canvas {
+        paint_thumbnail_right_panel(app, ui, canvas, right, track);
         return;
     }
     let toward = if !lyrics_only && cover_side == Side::Right { -slide } else { slide };
@@ -1255,14 +1292,16 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let free = 1.0 - stacked.map_or(0.0, |(_, g)| g);
     // Opening now playing, the cover grows into place.
     let opened = if cs.open_scale < 1.0 || cs.open_slide != 0.0 || cs.open_fade { theme::anim_bool_timed(ui.ctx(), "np-cover-open", app.np_open, cs.open_secs) } else { 1.0 };
-    let mut opening = if cs.open_scale < 1.0 { egui::lerp(cs.open_scale..=1.0, opened) } else { 1.0 };
+    let mut opening = if !app.recorder.is_thumbnail() && cs.open_scale < 1.0 { egui::lerp(cs.open_scale..=1.0, opened) } else { 1.0 };
     let fs = cs.fullscreen.filter(|_| app.fullscreen).unwrap_or_default();
     // Leaving full screen, it settles from a little bigger.
     // Going full screen, it grows from a little smaller. One value both ways, read every
     // frame: one read only on arriving would already be at its end.
     let mut settling = 0.0;
     let mut settle_fade = 1.0f32;
-    if let Some(f) = cs.fullscreen.filter(|f| f.enter.is_some() || f.leave.is_some()) {
+    if !app.recorder.is_thumbnail()
+        && let Some(f) = cs.fullscreen.filter(|f| f.enter.is_some() || f.leave.is_some())
+    {
         let (step, shift) = if app.fullscreen { (f.enter, f.enter_shift_vh) } else { (f.leave, f.leave_shift_vh) };
         let secs = step.map_or(0.0, |[_, s]| s).max(0.01);
         let full = ui.ctx().animate_bool_with_time(egui::Id::unique("np-cover-full"), app.fullscreen, secs / theme::anim_speed());
@@ -1281,7 +1320,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
     let center_y = col.top() + side / 2.0 + (col.height() - side - 110.0).max(0.0) * 0.35 * free;
     let art = Rect::from_center_size(pos2(col.center().x, center_y), Vec2::splat(side)).translate(shift);
     let art = Rect::from_center_size(art.center(), art.size() * opening).translate(vec2(cs.open_slide * side * (1.0 - opened), settling * window_h));
-    if cs.open_fade {
+    if !app.recorder.is_thumbnail() && cs.open_fade {
         ui.multiply_opacity(opened.clamp(0.0, 1.0));
     }
     if settle_fade < 1.0 {
@@ -1363,7 +1402,7 @@ fn cover_column(app: &mut App, ui: &mut Ui, col: Rect, track: &crate::model::Tra
             ui.painter().rect_stroke(art, cr, egui::Stroke::new(cs.outline[0], theme::with_alpha(Color32::WHITE, cs.outline[1])), egui::StrokeKind::Inside);
         }
     }
-    if app.recorder.active() {
+    if app.recorder.active() && !app.recorder.is_thumbnail() {
         paint_recording_watermark(app, ui, art, now);
     }
     // Below the header, whose buttons a tall cover would otherwise sit on top of; a disc only
@@ -1913,12 +1952,18 @@ pub(super) fn video_placeholder(ui: &Ui, picture: Rect, track: &crate::model::Tr
     }
 }
 
+fn karaoke_lyric_shift_secs() -> f64 {
+    let cfg = crate::karaoke_mic::config();
+    let song_delay = (-cfg.sync_ms).max(0) as f64 / 1000.0;
+    (cfg.lyrics_sync_ms as f64 / 1000.0) - song_delay
+}
+
 /// The line being sung over the bottom of the video, in a small frosted pill.
 fn video_line_pill(app: &App, ui: &Ui, picture: Rect) {
     let Some((id, set)) = app.lyrics.as_ref() else { return };
     let Some(lyrics) = app.lyric_prefs.choose(id, set).and_then(|p| set.get(p)) else { return };
     // As the lyrics panel has it: what's audible, on the listener's timing.
-    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+    let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64() + karaoke_lyric_shift_secs();
     let t = ((pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word)) * 1000.0) as i32;
     let pill = |size: Vec2| {
         let r = Rect::from_center_size(pos2(picture.center().x, picture.bottom() - 34.0), size + vec2(24.0, 12.0));
@@ -2253,7 +2298,7 @@ fn synced(app: &mut App, ui: &mut Ui, rect: Rect, id: &str, lyrics: &Lyrics, now
         vpos
     } else {
         // Audible position: the device plays what the player hands it a buffer later.
-        let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64();
+        let pos = app.audio.status.position_smooth().as_secs_f64() - app.audio.status.lyric_latency().as_secs_f64() + karaoke_lyric_shift_secs();
         app.lyric_clock.tick(pos, playing, now, app.audio.status.speed() as f64)
     };
     let t = pos - app.lyric_prefs.offset(id, lyrics.provider, lyrics.sync == Sync::Word);
@@ -2482,6 +2527,227 @@ fn paint_recording_watermark(app: &mut App, ui: &Ui, art: Rect, now: f64) {
     painter.galley(pos, galley, text_color);
 }
 
+fn measure_text_width(ui: &Ui, font_name: &str, text: &str, size: f32) -> f32 {
+    let font = theme::lyric_font_for(font_name, crate::preset::Weight::Bold, size, text);
+    ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, Color32::WHITE).size().x)
+}
+
+fn wrap_balanced_thumb(ui: &Ui, font_name: &str, text: &str, size: f32, max_w: f32) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return vec![String::new()];
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    for word in words {
+        if measure_text_width(ui, font_name, word, size) <= max_w {
+            tokens.push(word.to_owned());
+        } else {
+            let mut cur = String::new();
+            for ch in word.chars() {
+                let mut cand = cur.clone();
+                cand.push(ch);
+                if !cur.is_empty() && measure_text_width(ui, font_name, &cand, size) > max_w {
+                    tokens.push(cur);
+                    cur = ch.to_string();
+                } else {
+                    cur = cand;
+                }
+            }
+            if !cur.is_empty() {
+                tokens.push(cur);
+            }
+        }
+    }
+
+    let mut greedy: Vec<String> = Vec::new();
+    let mut cur = tokens[0].clone();
+    for tok in &tokens[1..] {
+        let cand = format!("{cur} {tok}");
+        if measure_text_width(ui, font_name, &cand, size) <= max_w {
+            cur = cand;
+        } else {
+            greedy.push(cur);
+            cur = tok.clone();
+        }
+    }
+    greedy.push(cur);
+
+    if greedy.len() == 2 && tokens.len() >= 2 {
+        let mut best_idx = 1usize;
+        let mut best_diff = f32::INFINITY;
+        for i in 1..tokens.len() {
+            let l1 = tokens[..i].join(" ");
+            let l2 = tokens[i..].join(" ");
+            let w1 = measure_text_width(ui, font_name, &l1, size);
+            let w2 = measure_text_width(ui, font_name, &l2, size);
+            if w1 <= max_w && w2 <= max_w {
+                let diff = (w1 - w2).abs();
+                if diff < best_diff {
+                    best_diff = diff;
+                    best_idx = i;
+                }
+            }
+        }
+        if best_diff.is_finite() {
+            return vec![tokens[..best_idx].join(" "), tokens[best_idx..].join(" ")];
+        }
+    }
+    greedy
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_thumb_block(
+    ui: &Ui,
+    font_name: &str,
+    text: &str,
+    max_w: f32,
+    start_sz: f32,
+    min_sz: f32,
+    max_lines: usize,
+    single_floor: f32,
+) -> (f32, Vec<String>) {
+    let mut sz = start_sz.round();
+    let floor = single_floor.round().max(min_sz.round());
+    while sz >= floor {
+        if measure_text_width(ui, font_name, text, sz) <= max_w {
+            return (sz, vec![text.to_owned()]);
+        }
+        sz -= 2.0;
+    }
+
+    let wrap_start = start_sz.min((single_floor + 12.0).max(start_sz * 0.85)).round();
+    let min_r = min_sz.round();
+    let mut sz = wrap_start;
+    while sz >= min_r {
+        let lines = wrap_balanced_thumb(ui, font_name, text, sz, max_w);
+        if lines.len() <= max_lines && lines.iter().all(|l| measure_text_width(ui, font_name, l, sz) <= max_w) {
+            return (sz, lines);
+        }
+        sz -= 2.0;
+    }
+
+    let mut lines = wrap_balanced_thumb(ui, font_name, text, min_r, max_w);
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            *last = format!("{}...", last.trim_end_matches(['.', ' ']));
+        }
+    }
+    (min_r, lines)
+}
+
+fn layout_thumb_lines(ui: &Ui, font_name: &str, lines: &[String], size: f32) -> (Vec<std::sync::Arc<egui::Galley>>, f32, f32) {
+    let galleys: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            let font = theme::lyric_font_for(font_name, crate::preset::Weight::Bold, size, l);
+            ui.fonts_mut(|f| f.layout_no_wrap(l.clone(), font, Color32::WHITE))
+        })
+        .collect();
+    let line_h = galleys.first().map_or(size, |g| g.size().y);
+    let step = size * 1.16;
+    let total_h = line_h + (galleys.len().saturating_sub(1) as f32) * step;
+    (galleys, step, total_h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_thumb_block(
+    app: &mut App,
+    ui: &Ui,
+    painter: &egui::Painter,
+    galleys: &[std::sync::Arc<egui::Galley>],
+    cx: f32,
+    top_y: f32,
+    step: f32,
+    font_size: f32,
+    text_alpha: f32,
+    glow_alpha: f32,
+) {
+    // Match karaoke.rs / apple-music-v3 lyric outer white glow (`glow_rem = 0.8`, `font_rem = 5.8`).
+    let blur = (0.8 * (font_size / 5.8)).max(1.5);
+    for (idx, galley) in galleys.iter().enumerate() {
+        if galley.job.text.is_empty() {
+            continue;
+        }
+        let sz = galley.size();
+        let pos = pos2(cx - sz.x * 0.5, top_y + idx as f32 * step);
+        if glow_alpha > 0.0
+            && let Some((tex, glow_rect, uv)) = app.lyric_view.text_glow(ui.ctx(), galley.clone(), pos, blur)
+        {
+            painter.image(tex, glow_rect, uv, theme::with_alpha(Color32::WHITE, glow_alpha));
+        }
+        painter.galley(pos, galley.clone(), theme::with_alpha(Color32::WHITE, text_alpha));
+    }
+}
+
+/// Draw the Apple Minimalist karaoke thumbnail panel on the right side (`KARAOKE VERSION`,
+/// centered auto-wrapped song title + artist, and bottom watermark) with SF Pro Display & lyric glow.
+fn paint_thumbnail_right_panel(app: &mut App, ui: &Ui, canvas: Rect, right: Rect, track: &crate::model::Track) {
+    let s = (canvas.width() / 1920.0).max(0.25);
+    let left = right.left().max(canvas.left() + canvas.width() * 0.456);
+    let cx = (left + canvas.right()) * 0.5;
+    let max_w = (canvas.right() - left - 140.0 * s).max(160.0);
+
+    let cfg = crate::recorder::thumbnail_config();
+    let tag_text = cfg.tag.trim().to_uppercase();
+    let title_text = track.title.trim().to_uppercase();
+    let artist_text = track.artist_line().trim().to_uppercase();
+    let wm_text = cfg.watermark.trim().to_owned();
+
+    let font_name = app.lyric_prefs.style(app.look()).font.clone();
+    let (tag_sz, tag_lines) = if tag_text.is_empty() {
+        (0.0, Vec::new())
+    } else {
+        fit_thumb_block(ui, &font_name, &tag_text, max_w, 46.0 * s, 22.0 * s, 1, 22.0 * s)
+    };
+    let (title_sz, title_lines) = fit_thumb_block(ui, &font_name, &title_text, max_w, 104.0 * s, 40.0 * s, 3, 78.0 * s);
+    let artist_cap = (title_sz * 0.65).clamp(30.0 * s, 60.0 * s);
+    let (artist_sz, artist_lines) = fit_thumb_block(ui, &font_name, &artist_text, max_w, artist_cap, 28.0 * s, 2, 44.0 * s);
+    let (wm_sz, wm_lines) = if wm_text.is_empty() {
+        (0.0, Vec::new())
+    } else {
+        fit_thumb_block(ui, &font_name, &wm_text, max_w, 30.0 * s, 18.0 * s, 1, 18.0 * s)
+    };
+
+    let (tag_g, tag_step, h_tag) = if tag_lines.is_empty() { (Vec::new(), 0.0, 0.0) } else { layout_thumb_lines(ui, &font_name, &tag_lines, tag_sz) };
+    let (title_g, title_step, h_title) = layout_thumb_lines(ui, &font_name, &title_lines, title_sz);
+    let (artist_g, artist_step, h_artist) = layout_thumb_lines(ui, &font_name, &artist_lines, artist_sz);
+    let (wm_g, wm_step, h_wm) = if wm_lines.is_empty() { (Vec::new(), 0.0, 0.0) } else { layout_thumb_lines(ui, &font_name, &wm_lines, wm_sz) };
+
+    let mut gap_tag_title = if tag_lines.is_empty() { 0.0 } else if title_lines.len() == 1 { 72.0 * s } else { 54.0 * s };
+    let mut gap_title_artist = if title_lines.len() + artist_lines.len() <= 2 { 24.0 * s } else { 20.0 * s };
+    let mut gap_artist_wm = if wm_lines.is_empty() { 0.0 } else if artist_lines.len() == 1 { 88.0 * s } else { 64.0 * s };
+
+    let total_h = h_tag + gap_tag_title + h_title + gap_title_artist + h_artist + gap_artist_wm + h_wm;
+    let max_stack_h = 780.0 * s;
+    if total_h > max_stack_h {
+        let gaps = gap_tag_title + gap_title_artist + gap_artist_wm;
+        if gaps > 1.0 {
+            let excess = total_h - max_stack_h;
+            let k = ((gaps - excess) / gaps).max(0.45);
+            gap_tag_title *= k;
+            gap_title_artist *= k;
+            gap_artist_wm *= k;
+        }
+    }
+    let final_h = h_tag + gap_tag_title + h_title + gap_title_artist + h_artist + gap_artist_wm + h_wm;
+    let center_y = canvas.top() + canvas.height() * (516.0 / 1080.0);
+    let mut y = center_y - final_h * 0.5;
+
+    let painter = ui.painter_at(canvas);
+    if !tag_g.is_empty() {
+        draw_thumb_block(app, ui, &painter, &tag_g, cx, y, tag_step, tag_sz, 0.96, 0.75);
+        y += h_tag + gap_tag_title;
+    }
+    draw_thumb_block(app, ui, &painter, &title_g, cx, y, title_step, title_sz, 1.0, 0.95);
+    y += h_title + gap_title_artist;
+    draw_thumb_block(app, ui, &painter, &artist_g, cx, y, artist_step, artist_sz, 0.97, 0.80);
+    if !wm_g.is_empty() {
+        y += h_artist + gap_artist_wm;
+        draw_thumb_block(app, ui, &painter, &wm_g, cx, y, wm_step, wm_sz, 0.88, 0.55);
+    }
+}
+
 /// Choose vocal removal model (Off, Real-time DSP, or MDX-Net AI) for Karaoke mode.
 fn karaoke_row(app: &mut App, ui: &mut Ui) {
     use crate::karaoke_audio::KaraokeModel;
@@ -2522,6 +2788,7 @@ fn record_row(app: &mut App, ui: &mut Ui) {
         Mode::Fast => crate::tr!("player-record-fast"),
     };
     let mut start_mode: Option<Mode> = None;
+    let mut export_thumb = false;
     let mut open_folder = false;
     submenu_row(ui, crate::tr!("player-record-lyrics"), default_label, None, None, true, |ui| {
         widgets::menu_body(ui, 220.0);
@@ -2534,6 +2801,10 @@ fn record_row(app: &mut App, ui: &mut Ui) {
             ui.close();
         }
         menu_divider(ui);
+        if widgets::menu_action(ui, Some(icon::SPARKLES), crate::tr!("player-record-export-thumbnail")) {
+            export_thumb = true;
+            ui.close();
+        }
         if widgets::menu_action(ui, Some(icon::FOLDER_OPEN), crate::tr!("player-record-open-folder")) {
             open_folder = true;
             ui.close();
@@ -2541,6 +2812,9 @@ fn record_row(app: &mut App, ui: &mut Ui) {
     });
     if let Some(m) = start_mode {
         super::recorder::start(app, ui.ctx(), Some(m));
+    }
+    if export_thumb {
+        super::recorder::export_thumbnail_now(app, ui.ctx());
     }
     if open_folder {
         crate::recorder::open_folder();
